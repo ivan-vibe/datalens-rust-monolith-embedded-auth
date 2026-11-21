@@ -38,6 +38,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-zstd", "compression-gzip", "decompression-gzip", "decompression-deflate", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"
 
 datalens-server = { path = "vendor/data-api/crates/datalens-server" }

@@ -557,6 +557,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "us-rs",
+ "uuid 1.29.2",
  "zstd 0.13.4",
 ]
 

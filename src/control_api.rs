@@ -1526,13 +1526,17 @@ async fn materialize_source_fields(content: &mut Value, refresh: &[String]) {
             continue;
         };
         let avatar_id = avatar.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let avatar_has_fields = schema
+            .iter()
+            .any(|field| field.get("avatar_id").and_then(Value::as_str) == Some(avatar_id.as_str()));
         let mut source = source.clone();
         let mut columns: Vec<Value> = source
             .get("raw_schema")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let must_refresh = refresh.iter().any(|id| id == source_id) || columns.is_empty();
+        let explicit_refresh = refresh.iter().any(|id| id == source_id);
+        let must_refresh = explicit_refresh || columns.is_empty();
         if must_refresh {
             let connection_id = source.get("connection_id").and_then(Value::as_str).unwrap_or_default();
             let source_type = source.get("source_type").and_then(Value::as_str).unwrap_or_default();
@@ -1562,19 +1566,22 @@ async fn materialize_source_fields(content: &mut Value, refresh: &[String]) {
                 .iter()
                 .filter_map(|column| column.get("name").and_then(Value::as_str))
                 .collect();
-            // A direct field whose column is gone (schema refreshed, source replaced) cannot
-            // be rendered and is exactly what the validator reports as an unknown reference.
-            schema.retain(|field| {
-                let direct = field.get("calc_mode").and_then(Value::as_str) == Some("direct");
-                if !direct {
-                    return true;
-                }
-                if field.get("avatar_id").and_then(Value::as_str) != Some(avatar_id.as_str()) {
-                    return true;
-                }
-                let source_name = field.get("source").and_then(Value::as_str).unwrap_or_default();
-                column_names.contains(&source_name)
-            });
+            // A field removed from the dataset must stay removed on the next validation: the
+            // editor saves the dataset without it, but the source still has the column. Only
+            // an explicit schema refresh may prune/add columns for an existing avatar.
+            if explicit_refresh {
+                schema.retain(|field| {
+                    let direct = field.get("calc_mode").and_then(Value::as_str) == Some("direct");
+                    if !direct {
+                        return true;
+                    }
+                    if field.get("avatar_id").and_then(Value::as_str) != Some(avatar_id.as_str()) {
+                        return true;
+                    }
+                    let source_name = field.get("source").and_then(Value::as_str).unwrap_or_default();
+                    column_names.contains(&source_name)
+                });
+            }
             for column in &columns {
                 let Some(name) = column.get("name").and_then(Value::as_str) else { continue };
                 let user_type = column
@@ -1611,18 +1618,19 @@ async fn materialize_source_fields(content: &mut Value, refresh: &[String]) {
                     }
                     continue;
                 }
+                if avatar_has_fields && !explicit_refresh {
+                    // The avatar already has its field set (this is a normal validation of a
+                    // saved dataset): do not resurrect columns the user deleted in the editor.
+                    continue;
+                }
+                // A dataset field id is not a column name: the editor validates it against
+                // `[a-z0-9_-]{1,36}`, while source columns are often camelCase. Generate a
+                // UUID, the same shape the reference control-api uses for direct fields.
+                let guid = uuid::Uuid::new_v4().to_string();
                 // Two tables can expose a column with the same name (orders and managers
                 // both have `category_name_level_1`). The dataset requires unique field
                 // titles, and the reference editor disambiguates with ` (1)`, ` (2)`, ...
-                let mut guid = name.to_string();
                 let mut title = name.to_string();
-                let mut suffix = 0;
-                while schema.iter().any(|field| {
-                    field.get("guid").and_then(Value::as_str) == Some(guid.as_str())
-                }) {
-                    suffix += 1;
-                    guid = format!("{name}-{suffix}");
-                }
                 let mut title_suffix = 0;
                 while schema.iter().any(|field| {
                     field.get("title").and_then(Value::as_str) == Some(title.as_str())

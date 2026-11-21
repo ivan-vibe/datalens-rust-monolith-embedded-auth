@@ -102,8 +102,32 @@ pub fn normalized_dataset_field(field: &Map<String, Value>) -> Value {
     dataset_field(field)
 }
 
+/// The editor only accepts `[a-z0-9_-]{1,36}` field ids. Early builds used the source column
+/// name for direct fields, so camelCase ids such as `retailAmount` make the field editor report
+/// "Invalid id format" and refuse to save. Keep the stored id (charts reference it), but expose
+/// a stable, valid `new_id` for the editor; `stored_field` drops it again before saving.
+fn valid_field_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 36
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-')
+}
+
+fn legacy_field_id(id: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hasher);
+    format!("legacy-{:016x}", hasher.finish())
+}
+
 fn dataset_field(field: &Map<String, Value>) -> Value {
     let mut out = field.clone();
+    if let Some(guid) = field.get("guid").and_then(Value::as_str) {
+        if !valid_field_id(guid) {
+            out.insert("new_id".to_string(), json!(legacy_field_id(guid)));
+        }
+    }
     let has_auto = field.get("has_auto_aggregation").and_then(Value::as_bool).unwrap_or(false);
     let lock_aggregation = field.get("lock_aggregation").and_then(Value::as_bool).unwrap_or(false);
     let calc_mode = field.get("calc_mode").and_then(Value::as_str).unwrap_or("direct");
@@ -571,6 +595,7 @@ fn stored_field(field: &Map<String, Value>) -> Value {
         "ui_settings",
         "virtual",
         "template_enabled",
+        "new_id",
     ] {
         out.remove(key);
     }
@@ -1111,12 +1136,20 @@ pub fn apply_dataset_updates(content: &mut Value, updates: &Value) {
             }
             "add_field" => {
                 if let Some(field) = update.get("field") {
-                    upsert_array_item(content, "result_schema", field.clone(), "guid");
+                    let mut field = field.clone();
+                    if let Some(object) = field.as_object_mut() {
+                        object.remove("new_id");
+                    }
+                    upsert_array_item(content, "result_schema", field, "guid");
                 }
             }
             "update_field" => {
                 if let Some(field) = update.get("field") {
-                    merge_field(content, field);
+                    let mut field = field.clone();
+                    if let Some(object) = field.as_object_mut() {
+                        object.remove("new_id");
+                    }
+                    merge_field(content, &field);
                 }
             }
             "delete_field" => {
@@ -2218,5 +2251,38 @@ mod tests {
         assert_eq!(options["data_types"]["items"].as_array().unwrap().len(), 17);
         assert_eq!(options["preview"]["enabled"], true);
         assert!(options.get("source_listing").is_none());
+    }
+
+    #[test]
+    fn legacy_camel_case_field_ids_get_a_valid_editor_id_but_keep_the_stored_guid() {
+        let field = json!({"guid": "retailAmount", "title": "x", "calc_mode": "direct"});
+        let mapped = dataset_field(field.as_object().expect("field"));
+        let new_id = mapped.get("new_id").and_then(Value::as_str).expect("new_id");
+        assert!(valid_field_id(new_id));
+        assert_eq!(mapped.get("guid").and_then(Value::as_str), Some("retailAmount"));
+        let stored = stored_field(mapped.as_object().expect("mapped"));
+        assert!(stored.get("new_id").is_none());
+        assert_eq!(stored.get("guid").and_then(Value::as_str), Some("retailAmount"));
+
+        let mut content = json!({"result_schema": [{"guid": "retailAmount", "title": "old"}]});
+        apply_dataset_updates(
+            &mut content,
+            &json!([{"action": "update_field", "field": {
+                "guid": "retailAmount", "new_id": new_id, "title": "new"
+            }}]),
+        );
+        let field = &content["result_schema"][0];
+        assert_eq!(field.get("guid").and_then(Value::as_str), Some("retailAmount"));
+        assert_eq!(field.get("title").and_then(Value::as_str), Some("new"));
+        assert!(field.get("new_id").is_none());
+    }
+
+    #[test]
+    fn uuid_field_ids_are_already_valid_and_need_no_shim() {
+        let field = json!({"guid": "42039440-f0d6-4e6e-8e33-d8fb81dd4159", "title": "x"});
+        let mapped = dataset_field(field.as_object().expect("field"));
+        assert!(mapped.get("new_id").is_none());
+        assert!(valid_field_id("42039440-f0d6-4e6e-8e33-d8fb81dd4159"));
+        assert!(!valid_field_id("retailAmount"));
     }
 }
