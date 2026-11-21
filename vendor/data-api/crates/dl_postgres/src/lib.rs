@@ -87,6 +87,26 @@ async fn acquire_slot<'a>(
     }
 }
 
+/// `password` removed, everything else kept: a DSN in a log line must not leak the secret.
+fn redact_dsn(dsn: &str) -> String {
+    let Some(at) = dsn.find('@') else {
+        return dsn.to_string();
+    };
+    let Some(scheme_end) = dsn.find("://") else {
+        return dsn.to_string();
+    };
+    let authority = &dsn[scheme_end + 3..at];
+    match authority.rfind(':') {
+        Some(colon) => format!(
+            "{}{}:***@{}",
+            &dsn[..scheme_end + 3],
+            &authority[..colon],
+            &dsn[at + 1..]
+        ),
+        None => dsn.to_string(),
+    }
+}
+
 /// The text of a driver error, with what `Display` leaves out.
 ///
 /// `tokio_postgres::Error`'s `Display` is just `db error` for a server-side error: the
@@ -205,7 +225,12 @@ async fn open(dsn: &str) -> Result<Client, ExecutorError> {
     config.options(options.trim());
     let connect = tokio::time::timeout(connect_timeout(), config.connect(tls_connector()?));
     let (client, connection) = match connect.await {
-        Ok(result) => result.map_err(|error| ExecutorError::new(format!("connect: {error}")))?,
+        // The DSN is the one piece of context a "connect: invalid configuration" does not
+        // carry; without it the error is impossible to attribute to a connection entry. The
+        // password is redacted before the text reaches a log line.
+        Ok(result) => result.map_err(|error| {
+            ExecutorError::new(format!("connect: {error} ({})", redact_dsn(&dsn)))
+        })?,
         Err(_) => {
             return Err(ExecutorError::new(format!(
                 "connect timed out after {}s",
@@ -828,5 +853,23 @@ mod tests {
             "two 200 ms queries took {elapsed:?}: the pool is serialising them"
         );
         assert_eq!(executor.idle().await, 2, "both connections should be back");
+    }
+}
+
+#[cfg(test)]
+mod redact_dsn_tests {
+    use super::redact_dsn;
+
+    #[test]
+    fn password_never_appears_in_a_connection_error() {
+        let redacted = redact_dsn("postgres://user:secret@db:5432/demo");
+        assert_eq!(redacted, "postgres://user:***@db:5432/demo");
+        assert!(!redacted.contains("secret"));
+    }
+
+    #[test]
+    fn a_dsn_without_credentials_is_left_alone() {
+        assert_eq!(redact_dsn("postgres://db/demo"), "postgres://db/demo");
+        assert_eq!(redact_dsn("not a dsn"), "not a dsn");
     }
 }
