@@ -92,6 +92,11 @@ fn user_headers(extra: &HeaderMap) -> reqwest::header::HeaderMap {
             }
         }
     }
+    // Never forward a caller-controlled tenant: US reads/writes happen in the deployment's
+    // tenant, the same one the engine validates against.
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&crate::data_direct::deployment_tenant()) {
+        out.insert("x-dl-tenantid", value);
+    }
     out
 }
 
@@ -119,6 +124,9 @@ fn public_user_headers(extra: &HeaderMap) -> reqwest::header::HeaderMap {
                 out.insert(name, value);
             }
         }
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&crate::data_direct::deployment_tenant()) {
+        out.insert("x-dl-tenantid", value);
     }
     out
 }

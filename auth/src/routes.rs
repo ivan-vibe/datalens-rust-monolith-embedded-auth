@@ -183,14 +183,18 @@ async fn signin(
     };
     let login = value.get("login").and_then(serde_json::Value::as_str).unwrap_or("");
     let password = value.get("password").and_then(serde_json::Value::as_str).unwrap_or("");
+    let user_agent = user_agent(&headers);
+    let user_ip = client_ip(&headers, peer);
+    let ip_key = user_ip.clone().unwrap_or_else(|| "unknown".to_string());
+    if let Some(retry_after) = state.signin_limiter.check(&ip_key, login) {
+        return too_many_attempts(&request_id, retry_after);
+    }
     // Passport-local validates only `z.string().min(1)` for both fields and turns any
     // failure into `done(null, false)` → redirect; complexity rules belong to /signup.
     if login.is_empty() || password.is_empty() {
+        state.signin_limiter.record_failure(&ip_key, login);
         return signin_fail_redirect(&request_id);
     }
-
-    let user_agent = user_agent(&headers);
-    let user_ip = client_ip(&headers, peer);
     let Ok(mut client) = state.db.acquire().await else {
         return signin_fail_redirect(&request_id);
     };
@@ -205,12 +209,34 @@ async fn signin(
     .await;
     state.db.release(client).await;
     match result {
-        Ok(tokens) => auth_success(&state.config, &request_id, &tokens),
+        Ok(tokens) => {
+            state.signin_limiter.record_success(login);
+            auth_success(&state.config, &request_id, &tokens)
+        }
         Err(error) => {
+            state.signin_limiter.record_failure(&ip_key, login);
             tracing::info!(%error, "signin failed");
             signin_fail_redirect(&request_id)
         }
     }
+}
+
+/// `429` with `Retry-After`: the window is short, so a legitimate user can just retry later.
+fn too_many_attempts(request_id: &str, retry_after_secs: u64) -> Response {
+    let mut response = http::json_value(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "code": "AUTH.TOO_MANY_ATTEMPTS",
+            "message": "Too many sign-in attempts, retry later",
+        }),
+        request_id,
+    );
+    if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 async fn signin_db(

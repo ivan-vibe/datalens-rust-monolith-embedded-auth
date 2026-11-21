@@ -1,5 +1,5 @@
 # DataLens Rust monolith — common tasks.
-.PHONY: build check test test-auth smoke-dataset smoke-axes e2e-ui up down reset ps logs parity
+.PHONY: build check test test-auth security-smoke smoke-dataset smoke-axes e2e-ui up down reset ps logs parity
 
 build:            ## release build of the single binary (auth is inside)
 	cargo build --release
@@ -13,6 +13,9 @@ test:             ## unit tests (monolith + auth)
 
 test-auth:        ## auth crate tests only
 	cd auth && cargo test --offline || cargo test
+
+security-smoke:   ## debug/tenant/cache/sign-in-throttle invariants against a live monolith
+	python3 scripts/security_smoke.py
 
 smoke-dataset:    ## replay the editor's second-drop/join/refresh flow against a live monolith
 	python3 scripts/dataset_editor_smoke.py

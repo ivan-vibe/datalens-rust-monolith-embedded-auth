@@ -33,7 +33,7 @@ scripts/                 сборка и дифф-тест против ориг
 ```bash
 git clone https://github.com/ivan-vibe/datalens-rust-monolith-embedded-auth.git
 cd datalens-rust-monolith-embedded-auth
-docker compose up -d --build      # или ./deploy/cluster.sh up
+./deploy/cluster.sh up            # один раз сгенерирует ключи/токены и поднимет стек
 ```
 
 Один проект, три сервиса: `postgres` (официальный образ DataLens), `monolith` и `ui`.
@@ -64,10 +64,10 @@ charts engine, control-api, meta-manager **и auth**.
 
 ### Ключи по умолчанию
 
-В `deploy/docker-compose.yml` стоят публичные демо-ключи открытого DataLens (пара PS256,
-`US_MASTER_TOKEN=us-master-token`, `AUTH_MASTER_TOKEN=auth-master-token`, fernet-ключ).
-Это не секреты — они опубликованы upstream. Для реального стенда переопределите их
-окружением; `./deploy/bootstrap.sh` умеет сгенерировать свои в `deploy/secrets/`.
+`cluster.sh up` при первом запуске сам вызывает `deploy/bootstrap.sh`: создаёт PS256-пару и
+случайные `US_MASTER_TOKEN`/`AUTH_MASTER_TOKEN` в `deploy/secrets/`. Прямой
+`docker compose up` без этого файла использует публичные демо-ключи upstream — только для
+локального просмотра. `DL_SKIP_BOOTSTRAP=1` отключает авто-генерацию для отладки.
 
 ## Сборка без Docker
 
@@ -90,6 +90,8 @@ Standalone-бинарник auth (`cd auth && cargo build --release`) остаё
 | `TOKEN_PRIVATE_KEY`, `TOKEN_PUBLIC_KEY` | PS256-ключи (PEM) |
 | `AUTH_POSTGRES_DSN` | DSN `pg-auth-db` |
 | `AUTH__JWT_KEY`, `AUTH_TOKEN_PUBLIC_KEY` | публичный ключ для проверки JWT |
+| `AUTH_SIGNIN_MAX_ATTEMPTS` / `AUTH_SIGNIN_IP_MAX_ATTEMPTS` / `AUTH_SIGNIN_WINDOW_SECS` | throttle логина: неудач на логин/IP за окно (10/50/300 с) |
+| `DL_PRIVATE_API_ALLOWED_CIDRS` | CIDR-список сетей, которым разрешён `/private/*`; по умолчанию только loopback |
 
 Остальные переменные — как в основном репозитории: `POSTGRES_DSN_LIST`,
 `META_MANAGER_PG_DSN`, `DL_CONNECTION_HOST_MAP`, `US_MASTER_TOKEN` и т.д.
@@ -110,6 +112,7 @@ Standalone-бинарник auth (`cd auth && cargo build --release`) остаё
 * `make test` — юнит-тесты монолита и auth;
 * `make smoke-dataset` — replay реального запроса редактора (вторая таблица, связь,
   `refresh_source`) против запущенного стенда, с проверкой ссылок `avatar/source/field`;
+* `make security-smoke` — auth/debug/tenant/cache инварианты и throttle на `/signin`;
 * `make smoke-axes` — сегментированные чарты с Y2: индексы осей должны быть плотными
   (баг «некорректный индекс для оси Y»), плюс диагностика пустого Y;
 * `make e2e-ui` — браузерный сценарий через Chrome DevTools Protocol: две таблицы drag-and-drop,

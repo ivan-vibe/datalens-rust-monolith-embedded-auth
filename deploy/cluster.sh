@@ -12,11 +12,18 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+command="${1:-up}"
+# Ready-to-run default: generate the PS256 keys and random master tokens on the first `up`.
+# This keeps the demo one command, but no deployment ever runs on the published demo tokens.
+if [ "$command" = "up" ] && [ ! -s deploy/secrets/compose.secrets.yml ] \
+   && [ "${DL_SKIP_BOOTSTRAP:-0}" != "1" ]; then
+  ./deploy/bootstrap.sh
+fi
+
 COMPOSE=(docker compose -p datalens-rust -f deploy/docker-compose.yml)
 if [ -s deploy/secrets/compose.secrets.yml ]; then
   COMPOSE+=(-f deploy/secrets/compose.secrets.yml)
 fi
-command="${1:-up}"
 shift || true
 
 case "$command" in

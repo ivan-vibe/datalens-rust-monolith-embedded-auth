@@ -102,3 +102,38 @@ chart parity против Python-референса **57/57**. В ходе пр�
 отсутствующий `AUTH_TOKEN_PUBLIC_KEY` у монолита (US отвечал `Unauthorized access` на
 пользовательские данные после логина) и шумный healthcheck Postgres (`pg_isready` без `-d`,
 FATAL каждые 5 секунд).
+
+## Третий проход: сеть, tenant и brute-force (2026-11-21) — исправлено
+
+Сравнение с security-срезом v101–v103 (`new-test-monilte-v9`) показало, что его код у нас
+уже есть (`us_direct`, `data_direct`, `engine_main`, query-cache, auth), но оставались
+деплой-разрывы:
+
+1. **`/private/*` пускал любой частный адрес.** Было `loopback + RFC1918 + link-local`;
+   теперь по умолчанию только loopback, а контейнерная сеть добавляется явным
+   `DL_PRIVATE_API_ALLOWED_CIDRS` (CIDR-список). В compose это `172.16.0.0/12` (UI-контейнер
+   на bridge), публичный порт остаётся `127.0.0.1:8099`. Нативный запуск выставляет список
+   через `run-native.py`. Для реального интернет-деплоя токен всё равно должен быть случайным.
+2. **`cluster.sh up` больше не стартует на демо-токенах.** Если `deploy/secrets/
+   compose.secrets.yml` ещё нет, первый `up` сам вызывает `deploy/bootstrap.sh`: генерируются
+   PS256-ключи и случайные `US_MASTER_TOKEN`/`AUTH_MASTER_TOKEN`. `DL_SKIP_BOOTSTRAP=1`
+   оставляет старое поведение для отладки.
+3. **Control-api принимал чужой tenant.** `x-dl-tenantid` теперь проверяется в
+   `require_authenticated_user` после валидации JWT (403 `TENANT_MISMATCH`) и **не**
+   форвардится в US: `user_headers`/`public_user_headers` всегда подставляют tenant деплоя.
+   Раньше `GET /api/v1/datasets/...` с `x-dl-tenantid: evil` отвечал 200.
+4. **Нет throttling на `/signin`.** Добавлен in-memory лимит: 10 неудач на логин и 50 на IP
+   за 5 минут (настраивается `AUTH_SIGNIN_MAX_ATTEMPTS`, `AUTH_SIGNIN_IP_MAX_ATTEMPTS`,
+   `AUTH_SIGNIN_WINDOW_SECS`). Ответ — 429 `AUTH.TOO_MANY_ATTEMPTS` с `Retry-After`;
+   успешный вход очищает счётчик логина, но не IP (не даёт сбросить spray одним валидным
+   аккаунтом). Для нескольких инстансов нужен общий store, здесь процесс-локальный лимит.
+5. **Порт редактирования DSN из v9:** ошибка connect теперь содержит DSN с заменённым
+   паролем (`user:***@host`), а не теряет контекст. Пароль в лог не попадает.
+6. **Security-регрессия:** добавлен `scripts/security_smoke.py` (`make security-smoke`) —
+   адаптация v9-чеклиста без записи в БД: debug 401/200, отсутствие секретов в `/debug/cache`,
+   cache-инварианты, tenant-спуф на engine и control-api, malformed id, `/private` без токена,
+   429 на серию неверных логинов.
+
+Остаточные риски: несколько auth-инстансов требуют общего rate-limit store; случайные
+master-токены генерируются только при `cluster.sh up`/`bootstrap.sh` (ручной запуск бинарника
+с дефолтными env остаётся на ответственность эксплуатации); `admin/admin` — менять пароль.

@@ -22,6 +22,11 @@ pub struct Config {
     pub cookie_max_age: i64,
     pub signup_disabled: bool,
     pub manage_local_users_disabled: bool,
+    /// Failed sign-ins allowed for one login inside `signin_window_secs`.
+    pub signin_max_attempts: u32,
+    /// Failed sign-ins allowed from one client IP inside the window (credential spraying).
+    pub signin_ip_max_attempts: u32,
+    pub signin_window_secs: u64,
     pub default_role: String,
     /// Comma-separated master tokens for the `/private/v1/*` routes (Node `MASTER_TOKEN`,
     /// which `getEnvTokenVariable` turns into a list and matches exactly). Empty = private
@@ -119,6 +124,9 @@ impl Config {
             // The native compose file sets AUTH_SIGNUP_DISABLED=true; keep the safe default.
             signup_disabled: env_bool("AUTH_SIGNUP_DISABLED", true),
             manage_local_users_disabled: env_bool("AUTH_MANAGE_LOCAL_USERS_DISABLED", false),
+            signin_max_attempts: env_i64("AUTH_SIGNIN_MAX_ATTEMPTS", 10)? as u32,
+            signin_ip_max_attempts: env_i64("AUTH_SIGNIN_IP_MAX_ATTEMPTS", 50)? as u32,
+            signin_window_secs: env_i64("AUTH_SIGNIN_WINDOW_SECS", 300)? as u64,
             default_role: env_string("AUTH_DEFAULT_ROLE", "datalens.viewer"),
             master_tokens: master_tokens(),
             db_pool_size: env_i64("AUTH_DB_POOL_SIZE", 4)? as usize,

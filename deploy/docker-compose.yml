@@ -73,6 +73,9 @@ services:
       META_US_URL: http://127.0.0.1:8099
       UI_PUBLIC_URL: http://127.0.0.1:8099
       CONTROL_API_URL: http://127.0.0.1:8099
+      # `/private/*` is loopback-only by default; the UI container lives on the compose
+      # bridge, so only that private network is allow-listed. The public port stays loopback.
+      DL_PRIVATE_API_ALLOWED_CIDRS: "172.16.0.0/12"
       AUTH_ENABLED: "true"
       AUTH__TYPE: NATIVE
       AUTH__JWT_ALGORITHM: PS256

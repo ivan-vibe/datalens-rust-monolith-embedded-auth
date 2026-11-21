@@ -216,6 +216,25 @@ fn percent_decode(value: &str) -> String {
 /// Gate for the control-api routes: the request must carry a **valid** NATIVE token. The old
 /// check only looked at header presence, so a `Bearer garbage` header reached the handlers,
 /// which then wrote through the service (master) token and bypassed US permissions.
+/// The tenant this deployment serves. `x-dl-tenantid` is caller-controlled, so it is never
+/// trusted for keys or forwarded to US; a mismatch is rejected for authenticated API calls.
+pub fn deployment_tenant() -> String {
+    std::env::var("TENANT_ID_OVERRIDE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "common".to_string())
+}
+
+fn tenant_header_mismatch<'a>(headers: &'a HeaderMap, tenant: &str) -> Option<&'a str> {
+    let value = headers
+        .get("x-dl-tenantid")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    (value != tenant).then_some(value)
+}
+
 pub fn require_authenticated_user(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let auth_enabled = std::env::var("AUTH_ENABLED")
         .map(|value| value == "true" || value == "1")
@@ -246,12 +265,25 @@ pub fn require_authenticated_user(headers: &HeaderMap) -> Result<(), (StatusCode
             "ERR.DS_API.REQUEST.AUTH: User access token header is missing".to_string(),
         ));
     };
-    auth.validate(&token).map(|_| ()).map_err(|error| {
+    auth.validate(&token).map_err(|error| {
         (
             StatusCode::UNAUTHORIZED,
             format!("ERR.DS_API.REQUEST.AUTH: Invalid user access token: {error}"),
         )
-    })
+    })?;
+    if auth_enabled {
+        // Validate the caller first: an anonymous request gets 401, not a tenant-specific 403.
+        let tenant = deployment_tenant();
+        if let Some(value) = tenant_header_mismatch(headers, &tenant) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "ERR.DS_API.REQUEST.TENANT_MISMATCH: tenant {value:?} is not this deployment's tenant"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 tokio::task_local! {
@@ -1186,5 +1218,17 @@ mod tests {
         let seen = with_snapshot(&headers, async { dl_us::current_snapshot() }).await;
         assert_eq!(seen.as_deref(), Some("snap-1"));
         assert_eq!(dl_us::current_snapshot(), None);
+    }
+
+    #[test]
+    fn tenant_header_is_checked_against_the_deployment_tenant() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(tenant_header_mismatch(&headers, "common"), None);
+        headers.insert("x-dl-tenantid", "common".parse().expect("header"));
+        assert_eq!(tenant_header_mismatch(&headers, "common"), None);
+        headers.insert("x-dl-tenantid", "evil".parse().expect("header"));
+        assert_eq!(tenant_header_mismatch(&headers, "common"), Some("evil"));
+        headers.insert("x-dl-tenantid", "  ".parse().expect("header"));
+        assert_eq!(tenant_header_mismatch(&headers, "common"), None);
     }
 }

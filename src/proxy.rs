@@ -81,22 +81,64 @@ pub async fn serve(port: u16, _data_api: u16, _us: u16, _engine: u16) -> std::io
 }
 
 
-/// Loopback plus the private ranges a container network uses (Docker Desktop on macOS
-/// hands out `192.168.65.0/24`, compose bridges use `172.16.0.0/12`, Linux hosts may use
-/// `10.0.0.0/8`). Anything publicly routable is still refused.
-fn is_internal_peer(ip: std::net::IpAddr) -> bool {
+/// Explicit IPv4 allowlist for the container that talks to `/private/*`.
+///
+/// The old behaviour accepted every RFC1918/link-local peer, which also meant any host on the
+/// same LAN when the monolith was started on `0.0.0.0`. The default is now loopback only;
+/// deployments that need a UI container add just that container network, e.g.
+/// `DL_PRIVATE_API_ALLOWED_CIDRS=172.31.250.0/24`.
+#[derive(Clone, Copy)]
+struct Cidr {
+    base: u32,
+    mask: u32,
+}
+
+impl Cidr {
+    fn parse(raw: &str) -> Option<Self> {
+        let (address, prefix) = raw.trim().split_once('/')?;
+        let address: std::net::Ipv4Addr = address.parse().ok()?;
+        let prefix: u32 = prefix.parse().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        Some(Self {
+            base: u32::from(address) & mask,
+            mask,
+        })
+    }
+
+    fn contains(self, address: std::net::Ipv4Addr) -> bool {
+        u32::from(address) & self.mask == self.base
+    }
+}
+
+fn allowed_cidrs() -> &'static [Cidr] {
+    static CIDRS: std::sync::OnceLock<Vec<Cidr>> = std::sync::OnceLock::new();
+    CIDRS.get_or_init(|| {
+        let raw = std::env::var("DL_PRIVATE_API_ALLOWED_CIDRS").unwrap_or_default();
+        raw.split(',')
+            .filter_map(|part| {
+                let part = part.trim();
+                if part.is_empty() {
+                    return None;
+                }
+                match Cidr::parse(part) {
+                    Some(cidr) => Some(cidr),
+                    None => {
+                        tracing::warn!(cidr = part, "ignoring invalid DL_PRIVATE_API_ALLOWED_CIDRS entry");
+                        None
+                    }
+                }
+            })
+            .collect()
+    })
+}
+
+fn peer_allowed(ip: std::net::IpAddr, cidrs: &[Cidr]) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])
-        }
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || cidrs.iter().any(|cidr| cidr.contains(v4)),
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
     }
 }
 
@@ -114,7 +156,7 @@ async fn internal_only(request: Request, next: middleware::Next) -> Response {
         let allowed = request
             .extensions()
             .get::<ConnectInfo<std::net::SocketAddr>>()
-            .map(|ConnectInfo(address)| is_internal_peer(address.ip()))
+            .map(|ConnectInfo(address)| peer_allowed(address.ip(), allowed_cidrs()))
             .unwrap_or(false);
         if !allowed {
             return (StatusCode::FORBIDDEN, "private API is internal").into_response();
@@ -195,29 +237,36 @@ fn text(status: StatusCode, message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::is_internal_peer;
+    use super::*;
+
+    fn cidrs(raw: &str) -> Vec<Cidr> {
+        raw.split(',').filter_map(Cidr::parse).collect()
+    }
 
     #[test]
-    fn private_api_peers_are_loopback_and_container_networks() {
-        for allowed in [
-            "127.0.0.1",
-            "::1",
-            "192.168.65.1", // Docker Desktop host gateway
-            "172.17.0.2",   // compose bridge
-            "10.1.2.3",
-            "169.254.1.1",
-            "fd00::1",
-        ] {
+    fn private_api_peers_are_loopback_plus_the_explicit_allowlist() {
+        let allow = cidrs("172.31.250.0/24,192.168.65.0/24");
+        for allowed in ["127.0.0.1", "::1", "172.31.250.7", "192.168.65.1"] {
             assert!(
-                is_internal_peer(allowed.parse().expect("ip")),
+                peer_allowed(allowed.parse().expect("ip"), &allow),
                 "{allowed} must reach /private/*"
             );
         }
-        for refused in ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"] {
+        for refused in [
+            "8.8.8.8",
+            "10.1.2.3",
+            "192.168.1.10", // same LAN, but not the container network
+            "172.31.251.1",
+            "2001:4860:4860::8888",
+        ] {
             assert!(
-                !is_internal_peer(refused.parse().expect("ip")),
+                !peer_allowed(refused.parse().expect("ip"), &allow),
                 "{refused} must not reach /private/*"
             );
         }
+        // Invalid entries are ignored; loopback does not depend on the env list.
+        let invalid = cidrs("not-a-cidr,10.0.0.0/33");
+        assert!(invalid.is_empty());
+        assert!(peer_allowed("127.0.0.1".parse().expect("ip"), &invalid));
     }
 }

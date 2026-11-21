@@ -93,7 +93,22 @@ PASS dataset editor smoke
 
 Запуск: `make smoke-axes`.
 
-### 4. Браузерный E2E (Node + Chrome DevTools Protocol)
+### 4. Безопасность (Python, живой монолит)
+
+`scripts/security_smoke.py` — порт подходящих проверок из v9.2
+`scripts/security/check-cache-invariants.py` (оригинал зависел от v9-путей и писал в БД).
+Проверяет:
+
+* `/debug/cache` без токена → 401, с admin → 200, в ответе нет DSN/пароля;
+* query-cache per-connection без env-fallback, entry-cache revision-validated и bounded,
+  fields-cache выключен;
+* спуф `x-dl-tenantid` → 403 и в engine, и в control-api;
+* malformed entry id → 4xx; `/private/*` без master-токена → 403;
+* серия неверных `/signin` → 429 с `Retry-After`, другой IP при этом не блокируется.
+
+Запуск: `make security-smoke`.
+
+### 5. Браузерный E2E (Node + Chrome DevTools Protocol)
 
 `scripts/ui_dataset_editor_e2e.mjs` повторяет то, что делает человек:
 
@@ -117,7 +132,7 @@ node scripts/ui_dataset_editor_e2e.mjs --out /tmp/e2e --keep-page
 `WebSocket`). Умеет `--url`, `--eval`, `--wait`, `--shot`, `--net`, `--console`, `--mouse`,
 `--drag`, `--click-text`; используется и как CLI для ручной отладки.
 
-### 5. Живой смоук дашборда и сборки
+### 6. Живой смоук дашборда и сборки
 
 После каждого рестарта/сборки:
 

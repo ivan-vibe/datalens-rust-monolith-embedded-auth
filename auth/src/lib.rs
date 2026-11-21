@@ -16,6 +16,7 @@ mod ids;
 mod jwt;
 mod models;
 mod password;
+mod ratelimit;
 mod routes;
 mod users_api;
 mod validation;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub config: Config,
     pub jwt: Jwt,
     pub db: Db,
+    pub signin_limiter: ratelimit::SigninLimiter,
 }
 
 fn required_env(name: &str) -> Result<String> {
@@ -102,7 +104,17 @@ where
         "datalens-auth-rs listening"
     );
 
-    let state = Arc::new(AppState { config, jwt, db });
+    let signin_limiter = ratelimit::SigninLimiter::new(
+        std::time::Duration::from_secs(config.signin_window_secs),
+        config.signin_max_attempts,
+        config.signin_ip_max_attempts,
+    );
+    let state = Arc::new(AppState {
+        config,
+        jwt,
+        db,
+        signin_limiter,
+    });
     let app = routes::router(state).layer(axum::middleware::from_fn(internal_only));
     let listener = tokio::net::TcpListener::bind((bind_host, port))
         .await
