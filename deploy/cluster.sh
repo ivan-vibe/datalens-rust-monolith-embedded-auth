@@ -20,7 +20,10 @@ if [ "$command" = "up" ] && [ ! -s deploy/secrets/compose.secrets.yml ] \
   ./deploy/bootstrap.sh
 fi
 
-COMPOSE=(docker compose -p datalens-rust -f deploy/docker-compose.yml)
+# Keep a project name distinct from datalens-rust-monolith: both stacks use a
+# postgres volume, and the official auth schema is not compatible with the one
+# the embedded monolith creates (duplicate tables on switch).
+COMPOSE=(docker compose -p datalens-rust-embedded -f deploy/docker-compose.yml)
 if [ -s deploy/secrets/compose.secrets.yml ]; then
   COMPOSE+=(-f deploy/secrets/compose.secrets.yml)
 fi
