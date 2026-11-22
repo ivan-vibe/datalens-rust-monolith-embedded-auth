@@ -48,12 +48,14 @@ with open(sys.argv[5], 'w') as handle:
     handle.write("  monolith:\n    environment:\n")
     handle.write(f"      TOKEN_PRIVATE_KEY: {yaml_string(private_key)}\n")
     handle.write(f"      TOKEN_PUBLIC_KEY: {yaml_string(public_key)}\n")
-    handle.write(f"      MASTER_TOKEN: {yaml_string(auth_token)}\n")
+    # In-process US authorises `/private/*` with `x-us-master-token` against
+    # `MASTER_TOKEN` (vendor/us-rust/src/config.rs). The UI sends `US_MASTER_TOKEN`,
+    # so both must be the US token; the auth token is only for `AUTH_MASTER_TOKEN`.
+    handle.write(f"      MASTER_TOKEN: {yaml_string(us_token)}\n")
     handle.write(f"      AUTH__JWT_KEY: {yaml_string(public_key)}\n")
     handle.write(f"      AUTH_TOKEN_PUBLIC_KEY: {yaml_string(public_key)}\n")
     handle.write(f"      AUTH_MASTER_TOKEN: {yaml_string(auth_token)}\n")
     handle.write(f"      US_MASTER_TOKEN: {yaml_string(us_token)}\n")
-    handle.write(f"      MASTER_TOKEN_US: {yaml_string(us_token)}\n")
     handle.write("  ui:\n    environment:\n")
     handle.write(f"      AUTH_TOKEN_PUBLIC_KEY: {yaml_string(public_key)}\n")
     handle.write(f"      AUTH_MASTER_TOKEN: {yaml_string(auth_token)}\n")

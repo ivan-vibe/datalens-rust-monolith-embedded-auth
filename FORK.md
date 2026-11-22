@@ -45,11 +45,11 @@ monolith** (раньше — для сервиса auth). UI, как и рань
 ```bash
 ./deploy/cluster.sh up
 # UI:     http://localhost:8091   admin / admin
-# HTTP/2: https://localhost:8092
 # API:    http://localhost:8099/ping
+# auth:   внутри монолита, внутренний порт 8097 (наружу не публикуется)
 ```
 
-Контейнеров четыре: `postgres`, `monolith`, `ui` (плюс сеть) — auth-контейнера нет.
+Контейнеров три: `postgres`, `monolith`, `ui` (плюс сеть) — auth-контейнера нет.
 Порт `8097` у монолита наружу **не публикуется**: UI ходит к нему по внутренней сети.
 
 ## Запуск (host, как в проде)

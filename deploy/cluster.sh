@@ -32,7 +32,7 @@ case "$command" in
     echo
     echo "UI      : http://localhost:8091   (admin / admin — change the password)"
     echo "API     : http://localhost:8099/ping"
-    echo "demo    : the 'seed' service loads the official demo data on first start"
+    echo "demo    : the monolith loads the official demo data on its first start"
     ;;
   down)  "${COMPOSE[@]}" down "$@" ;;
   reset) "${COMPOSE[@]}" down -v "$@" ;;
