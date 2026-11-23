@@ -2086,10 +2086,18 @@ async fn build_pivot_sparklines(
     shared: &Value,
 ) -> Option<crate::pivot_engine::PivotSparklines> {
     let row_items = crate::pivot_engine::placeholder_items(shared, "rows");
-    let dim_items: Vec<&Value> = row_items
+    let mut dim_items: Vec<&Value> = row_items
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("DIMENSION"))
         .collect();
+    // Column dimensions are part of the key too: the same row has a different series for each
+    // column (delivery service, year, ...).
+    let column_items = crate::pivot_engine::placeholder_items(shared, "pivot-table-columns");
+    dim_items.extend(
+        column_items
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("DIMENSION")),
+    );
     if dim_items.is_empty() {
         return None;
     }

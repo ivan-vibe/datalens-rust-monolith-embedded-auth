@@ -3241,6 +3241,24 @@ fn generate_table_rows(
             .unwrap_or_default(),
     );
 
+    let column_keys: Vec<String> = ctx
+        .response
+        .pointer("/pivot_data/columns_with_info")
+        .and_then(Value::as_array)
+        .map(|columns| {
+            columns
+                .iter()
+                .map(|column| {
+                    let cells = column
+                        .get("cells")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    pivot_row_key(ctx, &cells).unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let values_by_field = pivot_values_by_field(ctx, &rows_data);
     let bars = pivot_bars_by_field(&ctx.field_dict, &values_by_field);
 
@@ -3431,7 +3449,8 @@ fn generate_table_rows(
             }
             if !is_totals_row {
                 if let Some(sparklines) = sparklines {
-                    apply_pivot_sparkline(ctx, sparklines, &header, &mut cell);
+                    let column_key = column_keys.get(value_index).cloned().unwrap_or_default();
+                    apply_pivot_sparkline(ctx, sparklines, &header, &column_key, &mut cell);
                 }
             }
             cells.push(Value::Object(cell));
@@ -3475,6 +3494,7 @@ fn apply_pivot_sparkline(
     ctx: &PivotContext<'_>,
     sparklines: &PivotSparklines,
     header: &[Value],
+    column_key: &str,
     cell: &mut Map<String, Value>,
 ) {
     let Some(guid) = cell.get("fieldId").and_then(Value::as_str) else {
@@ -3483,16 +3503,29 @@ fn apply_pivot_sparkline(
     let Some(series) = sparklines.by_field.get(guid) else {
         return;
     };
-    let Some(key) = pivot_row_key(ctx, header) else {
+    let Some(row_key) = pivot_row_key(ctx, header) else {
         return;
     };
-    let Some((dates, values)) = series.rows.get(&key) else {
+    let full_key = if column_key.is_empty() {
+        row_key.clone()
+    } else {
+        format!("{row_key}\u{1f}{column_key}")
+    };
+    let Some((dates, values)) = series
+        .rows
+        .get(&full_key)
+        .or_else(|| series.rows.get(&row_key))
+    else {
         return;
     };
     cell.insert("type".to_string(), json!("sparkline"));
     cell.insert("value".to_string(), Value::Array(values.clone()));
     cell.insert("dates".to_string(), json!(dates));
-    if let Some(second) = series.secondary.get(&key) {
+    if let Some(second) = series
+        .secondary
+        .get(&full_key)
+        .or_else(|| series.secondary.get(&row_key))
+    {
         cell.insert("secondary".to_string(), Value::Array(second.clone()));
     }
     for (key, value) in &series.options {
