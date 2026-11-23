@@ -712,11 +712,42 @@ pub fn stored_dataset_data(
         avatars.push(Value::Object(avatar));
     }
 
-    let result_schema: Vec<Value> = array(dataset.get("result_schema"))
+    let mut result_schema: Vec<Value> = array(dataset.get("result_schema"))
         .iter()
         .filter_map(Value::as_object)
         .map(stored_field)
         .collect();
+
+    // A direct field keeps the *source column* type as `initial_data_type`: casting an array
+    // column to `string` must not erase the array type, otherwise the editor loses the
+    // "Массив дробных чисел" option and the field cannot be switched back.
+    let mut column_types: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for source in &sources {
+        if let Some(columns) = source
+            .pointer("/origin/raw_schema")
+            .and_then(Value::as_array)
+        {
+            for column in columns {
+                let name = column.get("name").and_then(Value::as_str).unwrap_or("");
+                let user_type = column.get("type").and_then(Value::as_str).unwrap_or("");
+                if !name.is_empty() && !user_type.is_empty() {
+                    column_types
+                        .entry(name.to_string())
+                        .or_insert_with(|| user_type.to_string());
+                }
+            }
+        }
+    }
+    for field in &mut result_schema {
+        if field.get("calc_mode").and_then(Value::as_str) != Some("direct") {
+            continue;
+        }
+        let source = field.get("source").and_then(Value::as_str).unwrap_or("");
+        if let Some(user_type) = column_types.get(source) {
+            field["initial_data_type"] = json!(user_type);
+        }
+    }
 
     Ok(json!({
         "rls": [],

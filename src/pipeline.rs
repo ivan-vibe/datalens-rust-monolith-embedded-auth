@@ -1821,6 +1821,259 @@ fn table_column_width(item: &Value) -> Option<String> {
     }
 }
 
+/// The series of a sparkline cell: the data-api hands an array field back either as a JSON
+/// array or as its text form (`"[1, 2, 3]"` / `"{1,2,3}"`), and the UI needs numbers.
+fn table_sparkline_series(raw: &Value) -> Value {
+    match raw {
+        Value::Array(_) => raw.clone(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.starts_with('[') {
+                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+                    return Value::Array(items);
+                }
+            }
+            Value::Null
+        }
+        _ => Value::Null,
+    }
+}
+
+/// The granularity a sparkline column is unfolded by: `sparklineSettings.dateGuid`.
+fn table_sparkline_date_guid(columns: &[&Value]) -> Option<String> {
+    columns.iter().find_map(|item| {
+        let settings = item.get("sparklineSettings")?;
+        if settings.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        settings
+            .get("dateGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Ask the dataset for the series of every table row: the same query, but grouped by the
+/// table dimensions **plus** the sparkline granularity. Returns the dimension order and a
+/// map `"dim1\u{1f}dim2" -> values ordered by the granularity field`.
+async fn table_unfold_sparkline_series(
+    state: &Arc<AppState>,
+    scope: &RequestScope,
+    dataset: &str,
+    revision: &Value,
+    dataset_fields: &Value,
+    params: &Value,
+    expanded: &Value,
+    columns: &[&Value],
+    date_guid: &str,
+    measure: &Value,
+) -> Option<(Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>)> {
+    let date_guid = date_guid.to_string();
+    let dataset_fields_value = dataset_fields;
+    let dataset_fields = dataset_fields_value.as_array()?;
+    let field_by_id = |guid: &str| {
+        dataset_fields.iter().find(|field| {
+            field
+                .get("id")
+                .or_else(|| field.get("guid"))
+                .and_then(Value::as_str)
+                == Some(guid)
+        })
+    };
+    let Some(date_field) = field_by_id(&date_guid).cloned() else {
+        return None;
+    };
+
+    let dim_guids: Vec<String> = columns
+        .iter()
+        .filter_map(|item| {
+            let guid = item.get("guid").and_then(Value::as_str)?;
+            if guid == date_guid {
+                return None;
+            }
+            // A chart-level field (e.g. the `TREE(...)` hierarchy) isnot in the dataset's
+            // /fields list, so fall back to the column item's own role.
+            let is_dimension = match field_by_id(guid) {
+                Some(field) => field.get("type").and_then(Value::as_str) == Some("DIMENSION"),
+                None => item.get("type").and_then(Value::as_str) == Some("DIMENSION"),
+            };
+            is_dimension.then(|| guid.to_string())
+        })
+        .collect();
+
+    let mut items: Vec<Value> = columns
+        .iter()
+        .filter(|item| {
+            item.get("guid")
+                .and_then(Value::as_str)
+                .map(|guid| dim_guids.iter().any(|dim| dim == guid))
+                .unwrap_or(false)
+        })
+        .map(|item| (*item).clone())
+        .collect();
+    items.push(json!({
+        "guid": date_guid,
+        "title": date_field.get("title").cloned().unwrap_or(Value::Null),
+        "type": "DIMENSION",
+        "data_type": date_field.get("data_type").cloned().unwrap_or_else(|| json!("date")),
+        "aggregation": "none",
+        "valid": true,
+        "hidden": false,
+    }));
+    items.push(measure.clone());
+
+    let mut shared = expanded.clone();
+    if let Some(object) = shared.as_object_mut() {
+        object.insert(
+            "visualization".to_string(),
+            json!({
+                "id": "flatTable",
+                "type": "table",
+                "placeholders": [{
+                    "id": "flat-table-columns",
+                    "type": "flat-table-columns",
+                    "items": items,
+                    "settings": {"groupping": "on"},
+                }],
+            }),
+        );
+        object.insert(
+            "extraSettings".to_string(),
+            json!({"totals": "off", "pagination": "off", "limit": 10000, "titleMode": "hide"}),
+        );
+    }
+
+    let body = table_request(&shared, params, dataset, revision, dataset_fields_value, None);
+    let outcome = match crate::data_direct::result(
+        &state.http,
+        &state.data_api,
+        &scope.headers,
+        dataset,
+        &body,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err((status, message)) => {
+            tracing::warn!(%status, %message, "sparkline series query failed");
+            return None;
+        }
+    };
+    let (fields, rows, _) = take_table_value_parts(outcome.body);
+    tracing::info!(
+        fields = fields.len(),
+        rows = rows.len(),
+        dims = dim_guids.len(),
+        "sparkline series query"
+    );
+
+    let dim_count = dim_guids.len();
+    let mut raw: std::collections::HashMap<String, Vec<(String, Value)>> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let data = row
+            .get("data")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if data.len() < dim_count + 2 {
+            continue;
+        }
+        let key = data[..dim_count]
+            .iter()
+            .map(table_string)
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        let date = table_string(&data[dim_count]);
+        let raw_value = &data[dim_count + 1];
+        let value = table_parse_number(raw_value)
+            .map(metric_json_number)
+            .unwrap_or_else(|| raw_value.clone());
+        raw.entry(key).or_default().push((date, value));
+    }
+    // Periods that exist for some rows but not for others must still be drawn as 0 instead of
+    // being skipped (otherwise the sparkline compresses the gaps).
+    let date_like = raw
+        .values()
+        .flat_map(|points| points.iter().map(|(date, _)| date.as_str()))
+        .next()
+        .map(|date| date.len() >= 10 && date.as_bytes().get(4) == Some(&b'-'))
+        .unwrap_or(false);
+    let all_dates: Vec<String> = if date_like {
+        let mut dates: Vec<String> = raw
+            .values()
+            .flat_map(|points| points.iter().map(|(date, _)| date.clone()))
+            .collect();
+        dates.sort();
+        dates.dedup();
+        dates
+    } else {
+        Vec::new()
+    };
+    let series = raw
+        .into_iter()
+        .map(|(key, mut points)| {
+            if date_like {
+                let known: std::collections::HashSet<String> = points
+                    .iter()
+                    .map(|(date, _)| date.clone())
+                    .collect();
+                for date in &all_dates {
+                    if !known.contains(date) {
+                        points.push((date.clone(), json!(0)));
+                    }
+                }
+            }
+            points.sort_by(|left, right| left.0.cmp(&right.0));
+            (key, points)
+        })
+        .collect();
+    Some((dim_guids, series))
+}
+
+/// `getSparklineSettingsViewOptions`: the same cell-view contract as the bars, but the cell
+/// value is a series (`array_float`/`array_int`) and the whole mini chart is drawn by the UI.
+///
+/// The settings live next to `barsSettings` in the column item, so flat and pivot tables use
+/// one and the same switch: `view: "sparkline"`.
+fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> {
+    let settings = item
+        .get("sparklineSettings")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut options = serde_json::Map::new();
+    options.insert("view".to_string(), json!("sparkline"));
+    options.insert(
+        "kind".to_string(),
+        json!(settings
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("bars")),
+    );
+    options.insert(
+        "colors".to_string(),
+        settings
+            .get("colors")
+            .filter(|value| value.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!(["#4FC3F7", "#E57BC0", "#E9A13B"])),
+    );
+    options.insert(
+        "height".to_string(),
+        json!(settings
+            .get("height")
+            .and_then(Value::as_i64)
+            .unwrap_or(30)),
+    );
+    for key in ["layerOrder", "tooltips", "wafflePoints", "layer1Kind", "layer1Color", "layer2Kind", "layer2Color", "secondaryTitle", "granularityTitle", "secondaryDateTitle", "totalMode"] {
+        if let Some(value) = settings.get(key) {
+            options.insert(key.to_string(), value.clone());
+        }
+    }
+    options
+}
+
 /// `getBarSettingsViewOptions`.
 fn table_bars_view_options(
     item: &Value,
@@ -2710,6 +2963,12 @@ fn table_build_data(
     drill: Option<&TableDrill>,
     params: &Value,
     lang: &str,
+    sparkline_series: Option<
+        &std::collections::HashMap<
+            String,
+            (Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>),
+        >,
+    >,
 ) -> Value {
     let mut titles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut data_types: std::collections::HashMap<String, String> =
@@ -2785,6 +3044,41 @@ fn table_build_data(
     let index_for = |guid: &str| -> Option<usize> {
         index_cache.get(guid).copied().flatten()
     };
+    // Explicit sorting from the sparkline settings: the "Сортировка" placeholder only
+    // reacts to header clicks, this one always applies.
+    let sparkline_sort = columns.iter().find_map(|item| {
+        let settings = item.get("sparklineSettings")?;
+        let guid = settings.get("sortGuid").and_then(Value::as_str)?;
+        let desc = settings.get("sortDirection").and_then(Value::as_str) == Some("desc");
+        Some((guid.to_string(), desc))
+    });
+    // The chart's own "Сортировка" placeholder wins: the sparkline sort only fills the gap
+    // when the chart is not sorted at all (otherwise the two orders fight each other).
+    let chart_has_sort = shared
+        .get("sort")
+        .and_then(Value::as_array)
+        .map(|items| !items.is_empty())
+        .unwrap_or(false);
+    if chart_has_sort {
+        // keep the order the data-api returned
+    } else if let Some((guid, desc)) = sparkline_sort {
+        if let Some(index) = index_for(&guid) {
+            rows.sort_by(|left, right| {
+                let value = |row: &Value| {
+                    row.get("data")
+                        .and_then(Value::as_array)
+                        .and_then(|data| data.get(index))
+                        .and_then(table_parse_number)
+                        .unwrap_or(f64::NAN)
+                };
+                let ordering = value(left)
+                    .partial_cmp(&value(right))
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                if desc { ordering.reverse() } else { ordering }
+            });
+        }
+    }
+
     let data_type_for = |item: &Value| -> String {
         let guid = item.get("guid").and_then(|value| value.as_str()).unwrap_or("");
         data_types
@@ -2947,6 +3241,24 @@ fn table_build_data(
                 .unwrap_or(false)
         })
         .collect();
+    // The sparkline is a column view, not a value formatter: it may sit on an array field and
+    // must win over the number/array branches below.
+    let column_sparkline: Vec<bool> = columns
+        .iter()
+        .map(|item| {
+            item.pointer("/sparklineSettings/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && (item
+                    .pointer("/sparklineSettings/dateGuid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|guid| !guid.is_empty())
+                    || item
+                        .get("data_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|dtype| dtype.starts_with("array_")))
+        })
+        .collect();
     // Borrow the colour vectors instead of cloning them per column: a continuous
     // gradient can have one string per row, and the clone was O(rows × columns).
     let column_background: Vec<Option<&(bool, Vec<Option<String>>)>> = columns
@@ -2978,7 +3290,67 @@ fn table_build_data(
         if let Some(width) = table_column_width(item) {
             cell.insert("width".to_string(), json!(width));
         }
-        if table_is_number_type(data_type) {
+        if column_sparkline.get(index).copied().unwrap_or(false) {
+            cell.insert("type".to_string(), json!("sparkline"));
+            for (key, value) in table_sparkline_view_options(item) {
+                cell.insert(key, value);
+            }
+            // Number formatting (percent, precision, prefix/postfix) belongs to the value,
+            // so the cell view gets it too and the tooltip can render it.
+            cell.insert(
+                "formatting".to_string(),
+                table_format_options(item),
+            );
+            // The tooltip names the second layer by its column title.
+            let has_secondary_title = item
+                .pointer("/sparklineSettings/secondaryTitle")
+                .and_then(Value::as_str)
+                .is_some();
+            // The cell formats periods with the granularity field's own format pattern.
+            if let Some(date_guid) = item
+                .pointer("/sparklineSettings/dateGuid")
+                .and_then(Value::as_str)
+            {
+                if let Some(pattern) = fields
+                    .iter()
+                    .find(|field| {
+                        field
+                            .get("id")
+                            .or_else(|| field.get("guid"))
+                            .and_then(Value::as_str)
+                            == Some(date_guid)
+                    })
+                    .and_then(|field| field.get("format"))
+                    .and_then(Value::as_str)
+                {
+                    cell.insert("dateFormat".to_string(), json!(pattern));
+                }
+            }
+            if !has_secondary_title {
+                if let Some(secondary_guid) = item
+                    .pointer("/sparklineSettings/secondaryGuid")
+                    .and_then(Value::as_str)
+                {
+                    if let Some(title) = fields
+                        .iter()
+                        .find(|field| {
+                            field
+                                .get("id")
+                                .or_else(|| field.get("guid"))
+                                .and_then(Value::as_str)
+                                == Some(secondary_guid)
+                        })
+                        .and_then(|field| field.get("title"))
+                        .and_then(Value::as_str)
+                    {
+                        cell.insert("secondaryTitle".to_string(), json!(title));
+                    }
+                }
+            }
+            if !cell.contains_key("width") {
+                cell.insert("width".to_string(), json!("170px"));
+            }
+        } else if table_is_number_type(data_type) {
             cell.insert("type".to_string(), json!("number"));
             cell.insert("formatter".to_string(), json!({}));
             cell.insert("view".to_string(), json!("number"));
@@ -3047,6 +3419,82 @@ fn table_build_data(
             cell.insert("fieldId".to_string(), json!(guid));
             if raw.is_null() {
                 cell.insert("value".to_string(), raw);
+            } else if column_sparkline.get(column_index).copied().unwrap_or(false) {
+                // A column with `sparklineSettings.dateGuid` gets its series from the
+                // granularity query; an array field falls back to its own value.
+                let unfolded = sparkline_series
+                    .and_then(|map| map.get(guid))
+                    .and_then(|(dims, series)| {
+                    let key = dims
+                        .iter()
+                        .map(|guid| {
+                            index_for(guid)
+                                .and_then(|index| data.get(index))
+                                .map(table_string)
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\u{1f}");
+                    series.get(&key).cloned()
+                });
+                let (value, dates) = match unfolded {
+                    Some(mut points) => {
+                        // `maxPoints`: keep the biggest values and drop the rest, then restore
+                        // the chronological order for the drawing.
+                        let max_points = item
+                            .pointer("/sparklineSettings/maxPoints")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        if max_points > 0 && points.len() > max_points {
+                            points.sort_by(|left, right| {
+                                table_parse_number(&right.1)
+                                    .partial_cmp(&table_parse_number(&left.1))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            points.truncate(max_points);
+                            points.sort_by(|left, right| left.0.cmp(&right.0));
+                        }
+                        (
+                        Value::Array(points.iter().map(|(_, value)| value.clone()).collect()),
+                        Some(Value::Array(
+                            points.iter().map(|(date, _)| json!(date)).collect(),
+                        )),
+                        )
+                    }
+                    None => (table_sparkline_series(&raw), None),
+                };
+                cell.insert("type".to_string(), json!("sparkline"));
+                cell.insert("value".to_string(), value);
+                if let Some(dates) = dates {
+                    cell.insert("dates".to_string(), dates);
+                }
+                // A combo column overlays a second measure: same dimensions, other measure.
+                if let (Some(map), Some(secondary_guid)) = (
+                    sparkline_series,
+                    item.pointer("/sparklineSettings/secondaryGuid")
+                        .and_then(Value::as_str),
+                ) {
+                    if let Some((dims, series)) = map.get(secondary_guid) {
+                        let key = dims
+                            .iter()
+                            .map(|dim| {
+                                index_for(dim)
+                                    .and_then(|index| data.get(index))
+                                    .map(table_string)
+                                    .unwrap_or_default()
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\u{1f}");
+                        if let Some(second) = series.get(&key) {
+                            cell.insert(
+                                "secondary".to_string(),
+                                Value::Array(
+                                    second.iter().map(|(_, value)| value.clone()).collect(),
+                                ),
+                            );
+                        }
+                    }
+                }
             } else if raw.is_array() {
                 cell.insert(
                     "value".to_string(),
@@ -4315,6 +4763,82 @@ async fn run_table_shared(
     if rows.len() > 100_000 {
         return Err(rows_oversize(100_000, rows.len()));
     }
+    // `sparklineSettings.dateGuid`: the rows above are aggregated by the table dimensions,
+    // so the per-point values come from one more query grouped by dimensions + granularity.
+    // One granularity query per sparkline column: two sparklines in one table may show
+    // different measures (Sales, Orders, ...) and must not share one series.
+    let mut sparkline_series: std::collections::HashMap<
+        String,
+        (Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>),
+    > = std::collections::HashMap::new();
+    for column in &columns {
+        let Some(date_guid) = column
+            .pointer("/sparklineSettings/dateGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty())
+        else {
+            continue;
+        };
+        let Some(measure_guid) = column.get("guid").and_then(Value::as_str) else {
+            continue;
+        };
+        let secondary_guid = column
+            .pointer("/sparklineSettings/secondaryGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty());
+        // The combo column needs one query per layer: its own measure and the overlaid one.
+        let secondary_date = column
+            .pointer("/sparklineSettings/secondaryDateGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty())
+            .unwrap_or(date_guid)
+            .to_string();
+        let mut targets: Vec<(String, Value, String)> =
+            vec![(measure_guid.to_string(), (*column).clone(), date_guid.to_string())];
+        if let Some(secondary_guid) = secondary_guid {
+            if secondary_guid != measure_guid {
+                if let Some(fields) = dataset_fields.as_array() {
+                    if let Some(field) = fields.iter().find(|field| {
+                        field
+                            .get("id")
+                            .or_else(|| field.get("guid"))
+                            .and_then(Value::as_str)
+                            == Some(secondary_guid)
+                    }) {
+                        targets.push((secondary_guid.to_string(), json!({
+                            "guid": secondary_guid,
+                            "title": field.get("title").cloned().unwrap_or(Value::Null),
+                            "type": "MEASURE",
+                            "data_type": field.get("data_type").cloned().unwrap_or_else(|| json!("float")),
+                            "aggregation": field.get("aggregation").cloned().unwrap_or_else(|| json!("sum")),
+                        }), secondary_date.clone()));
+                    }
+                }
+            }
+        }
+        for (key, measure, target_date) in targets {
+            if sparkline_series.contains_key(&key) {
+                continue;
+            }
+            if let Some(series) = table_unfold_sparkline_series(
+                state,
+                scope,
+                dataset,
+                &revision,
+                &dataset_fields,
+                params,
+                &expanded,
+                &columns,
+                &target_date,
+                &measure,
+            )
+            .await
+            {
+                sparkline_series.insert(key, series);
+            }
+        }
+    }
+    let sparkline_series = (!sparkline_series.is_empty()).then_some(sparkline_series);
     let build_started = std::time::Instant::now();
     // Typed/borrowed table fast path. The legacy builder remains the fallback for
     // drill/background/tree/totals shapes and for TABLE_TYPED=0.
@@ -4345,6 +4869,7 @@ async fn run_table_shared(
                 drill.as_ref(),
                 params,
                 lang,
+                sparkline_series.as_ref(),
             );
             let rows_length = data
                 .get("rows")

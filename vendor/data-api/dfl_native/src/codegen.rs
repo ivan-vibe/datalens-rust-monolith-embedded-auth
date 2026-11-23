@@ -1293,6 +1293,9 @@ impl<'a> Codegen<'a> {
             if let Some(rendered) = self.logical_call(name, args)? {
                 return Ok(rendered);
             }
+            if let Some(rendered) = self.db_call(name, args)? {
+                return Ok(rendered);
+            }
             if let Some(rendered) = self.db_cast_call(name, args)? {
                 return Ok(rendered);
             }
@@ -1522,6 +1525,60 @@ impl<'a> Codegen<'a> {
             return Ok(None);
         };
         Ok(Some(self.render_is(&args[0], kind, false)?))
+    }
+
+    /// `DB_CALL_STRING('fn', arg, ...)` and friends: call a native function of the database.
+    ///
+    /// `dl_formula` has no registry template for these: the first argument is the *name* of the
+    /// database function, so the SQL is simply `<fn>(<args>)` — the whole point of the family is
+    /// to reach a function the DataLens registry does not know (ClickHouse's `groupArray`,
+    /// PostgreSQL's `string_agg`, `GROUP_CONCAT` in MySQL, ...).
+    ///
+    /// The `DB_CALL_AGG_*` variants are aggregates and are rendered by the same code: the caller
+    /// marks them as such through [`func_props::can_be_aggregate`], so the query keeps the
+    /// `GROUP BY` contract.
+    fn db_call(&self, name: &str, args: &[Item]) -> Result<Option<Rendered>, String> {
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("db_call_") {
+            return Ok(None);
+        }
+        let Some(Item::Str(function)) = args.first() else {
+            return Err(format!(
+                "{name}: the first argument must be the database function name as a string \
+                 literal, e.g. {name}('string_agg', [field], ',')"
+            ));
+        };
+        if function.trim().is_empty() {
+            return Err(format!("{name}: the database function name is empty"));
+        }
+        let mut sqls = Vec::with_capacity(args.len().saturating_sub(1));
+        for arg in &args[1..] {
+            sqls.push(self.render(arg, 0)?.sql);
+        }
+        // The return type is spelled in the function name (`DB_CALL_AGG_STRING` -> string); an
+        // unknown suffix keeps the type the expression has in SQL, i.e. a string, so the cell
+        // still renders instead of failing the whole query.
+        let dtype = if lower.contains("array_str") {
+            DataType::ArrayStr
+        } else if lower.contains("array_int") {
+            DataType::ArrayInt
+        } else if lower.contains("array_float") {
+            DataType::ArrayFloat
+        } else if lower.contains("bool") {
+            DataType::Boolean
+        } else if lower.contains("float") {
+            DataType::Float
+        } else if lower.contains("int") {
+            DataType::Integer
+        } else {
+            DataType::String
+        };
+        Ok(Some(Rendered {
+            sql: format!("{}({})", function, sqls.join(", ")),
+            dtype,
+            prec: PREC_ATOM,
+            token: dtype.name().to_string(),
+        }))
     }
 
     /// `DB_CAST(expression, "native_type" [, param ...])`: an explicit cast to a database type.
@@ -2594,5 +2651,45 @@ mod tests {
         assert_eq!(normalize_exponent("1.5e-10"), "1.5e-10");
         assert_eq!(normalize_exponent("5e-324"), "5e-324");
         assert_eq!(normalize_exponent("0.0001"), "0.0001");
+    }
+
+    #[test]
+    fn db_call_renders_the_database_function_verbatim() {
+        // `DB_CALL_*`: the first argument is the name of a native function, so the SQL is the
+        // call itself. The family is dialect-agnostic on purpose — the name is the user's.
+        let mut fields = FieldTypes::new();
+        fields.insert("name".to_string(), DataType::String);
+        for dialect in [Dialect::Postgres, Dialect::ClickHouse, Dialect::Mysql] {
+            let item = crate::parse_formula("DB_CALL_STRING('md5', [name])").unwrap();
+            let compiled = compile_named(&item, dialect, &fields, &FieldNames::new()).unwrap();
+            assert_eq!(compiled.sql, "md5(name)");
+            assert_eq!(compiled.data_type, DataType::String);
+        }
+    }
+
+    #[test]
+    fn db_call_agg_is_an_aggregate() {
+        let mut fields = FieldTypes::new();
+        fields.insert("name".to_string(), DataType::String);
+        let item =
+            crate::parse_formula("DB_CALL_AGG_STRING('string_agg', [name], ',')").unwrap();
+        // The name is an aggregate: the plan may lift it as an aggregate leaf, and the
+        // analysis has to report it as one.
+        let analysis = crate::analyze(&item);
+        assert!(analysis.has_aggregate);
+        assert_eq!(analysis.aggregates, vec!["db_call_agg_string".to_string()]);
+        let compiled = compile_named(&item, Dialect::Postgres, &fields, &FieldNames::new()).unwrap();
+        assert_eq!(compiled.sql, "string_agg(name, ',')");
+        assert_eq!(compiled.data_type, DataType::String);
+    }
+
+    #[test]
+    fn db_call_rejects_a_non_literal_function_name() {
+        let mut fields = FieldTypes::new();
+        fields.insert("name".to_string(), DataType::String);
+        let item = crate::parse_formula("DB_CALL_STRING([name], [name])").unwrap();
+        let error = compile_named(&item, Dialect::Postgres, &fields, &FieldNames::new())
+            .unwrap_err();
+        assert!(error.contains("first argument"), "{error}");
     }
 }

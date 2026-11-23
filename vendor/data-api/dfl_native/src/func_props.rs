@@ -64,15 +64,31 @@ fn with_lowercase<R>(name: &str, use_name: impl FnOnce(&str) -> R) -> R {
     use_name(&name.to_ascii_lowercase())
 }
 
+/// `DB_CALL_AGG_*` is an aggregate by definition: it calls a native aggregate function of the
+/// database (`string_agg`, `groupArray`, `GROUP_CONCAT`, ...), even though `dl_formula` keeps
+/// it outside the aggregate registry because its first argument is the function name.
+fn is_db_call_agg(lower: &str) -> bool {
+    lower.starts_with("db_call_agg_")
+}
+
 /// Properties of a function name, whatever the case it was written in.
 pub fn name_ops(name: &str) -> NameOps {
-    with_lowercase(name, |lower| match names().get(lower).copied() {
-        Some(flags) => NameOps {
-            can_be_aggregate: flags & CAN_BE_AGGREGATE != 0,
-            can_be_window: flags & CAN_BE_WINDOW != 0,
-            can_be_nonwindow: flags & CAN_BE_NONWINDOW != 0,
-        },
-        None => NameOps::default(),
+    with_lowercase(name, |lower| {
+        if is_db_call_agg(lower) {
+            return NameOps {
+                can_be_aggregate: true,
+                can_be_window: false,
+                can_be_nonwindow: false,
+            };
+        }
+        match names().get(lower).copied() {
+            Some(flags) => NameOps {
+                can_be_aggregate: flags & CAN_BE_AGGREGATE != 0,
+                can_be_window: flags & CAN_BE_WINDOW != 0,
+                can_be_nonwindow: flags & CAN_BE_NONWINDOW != 0,
+            },
+            None => NameOps::default(),
+        }
     })
 }
 
@@ -100,6 +116,14 @@ pub fn call_props(name: &str) -> CallProps {
                 can_be_aggregate: false,
                 can_be_window: false,
                 can_be_nonwindow: true,
+            };
+        }
+        if is_db_call_agg(lower) {
+            return CallProps {
+                known: true,
+                can_be_aggregate: true,
+                can_be_window: false,
+                can_be_nonwindow: false,
             };
         }
         match names().get(lower).copied() {
