@@ -844,6 +844,19 @@ fn bar_cell_settings(
 }
 
 /// Bars settings for one field (`settingsByField[guid].barsSettings`).
+/// One sparkline measure of a pivot: options for the cell view plus the series per row key.
+#[derive(Default, Clone)]
+pub struct PivotSparklineSeries {
+    pub options: serde_json::Map<String, Value>,
+    pub rows: std::collections::HashMap<String, (Vec<String>, Vec<Value>)>,
+    pub secondary: std::collections::HashMap<String, Vec<Value>>,
+}
+
+#[derive(Default, Clone)]
+pub struct PivotSparklines {
+    pub by_field: std::collections::HashMap<String, PivotSparklineSeries>,
+}
+
 struct PivotBars {
     options: Map<String, Value>,
     column_values: Vec<Value>,
@@ -1894,7 +1907,7 @@ fn merge_filters(
         .collect()
 }
 
-fn placeholder_items(shared: &Value, placeholder_id: &str) -> Vec<Value> {
+pub fn placeholder_items(shared: &Value, placeholder_id: &str) -> Vec<Value> {
     shared
         .pointer("/visualization/placeholders")
         .and_then(Value::as_array)
@@ -3187,7 +3200,10 @@ fn is_sort_by_role_allowed(pivot_structure: &Value, pivot_totals: &Value, role: 
     true
 }
 
-fn generate_table_rows(ctx: &PivotContext<'_>) -> Result<Vec<Value>, String> {
+fn generate_table_rows(
+    ctx: &PivotContext<'_>,
+    sparklines: Option<&PivotSparklines>,
+) -> Result<Vec<Value>, String> {
     let extra = ctx
         .shared
         .get("extraSettings")
@@ -3413,6 +3429,11 @@ fn generate_table_rows(ctx: &PivotContext<'_>) -> Result<Vec<Value>, String> {
                     cell.insert(key.clone(), value.clone());
                 }
             }
+            if !is_totals_row {
+                if let Some(sparklines) = sparklines {
+                    apply_pivot_sparkline(ctx, sparklines, &header, &mut cell);
+                }
+            }
             cells.push(Value::Object(cell));
         }
         rows.push(json!({"cells": cells}));
@@ -3427,6 +3448,56 @@ fn generate_table_rows(ctx: &PivotContext<'_>) -> Result<Vec<Value>, String> {
     colorize_rows_by_field_background(ctx, &mut rows, &rows_data, &annotations)?;
     colorize_rows_by_color_field(ctx, &mut rows, &rows_data, &annotations, &colors)?;
     Ok(rows)
+}
+
+/// Key of a pivot row: the raw dimension values in header order, joined the same way the
+/// sparkline series query joins them.
+fn pivot_row_key(ctx: &PivotContext<'_>, header: &[Value]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::with_capacity(header.len());
+    for item in header {
+        if item.is_array() {
+            let (value, _, _) = cell_identity(ctx, item)?;
+            parts.push(match &value {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            });
+        } else {
+            parts.push(String::new());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\u{1f}"))
+}
+
+/// Replaces a numeric pivot cell with the sparkline of its row, when the measure has
+/// `sparklineSettings` and the series for this row exists. Totals keep their number.
+fn apply_pivot_sparkline(
+    ctx: &PivotContext<'_>,
+    sparklines: &PivotSparklines,
+    header: &[Value],
+    cell: &mut Map<String, Value>,
+) {
+    let Some(guid) = cell.get("fieldId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(series) = sparklines.by_field.get(guid) else {
+        return;
+    };
+    let Some(key) = pivot_row_key(ctx, header) else {
+        return;
+    };
+    let Some((dates, values)) = series.rows.get(&key) else {
+        return;
+    };
+    cell.insert("type".to_string(), json!("sparkline"));
+    cell.insert("value".to_string(), Value::Array(values.clone()));
+    cell.insert("dates".to_string(), json!(dates));
+    if let Some(second) = series.secondary.get(&key) {
+        cell.insert("secondary".to_string(), Value::Array(second.clone()));
+    }
+    for (key, value) in &series.options {
+        cell.insert(key.clone(), value.clone());
+    }
 }
 
 fn get_row_cell_metadata(
@@ -4213,6 +4284,7 @@ pub fn build_data(
     params: &Value,
     response: &Value,
     lang: &str,
+    sparklines: Option<&PivotSparklines>,
 ) -> Result<Value, String> {
     let Some(pivot_data) = response.get("pivot_data") else {
         return Err("data-api response is not a pivot response".to_string());
@@ -4233,7 +4305,7 @@ pub fn build_data(
         return Ok(json!({"head": [], "rows": [], "footer": []}));
     }
     let ctx = build_context(shared, response, lang)?;
-    let mut rows = generate_table_rows(&ctx)?;
+    let mut rows = generate_table_rows(&ctx, sparklines)?;
     let mut head = generate_table_head(&ctx)?;
     let mut footer: Vec<Value> = Vec::new();
     if is_totals_enabled(shared) {

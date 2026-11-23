@@ -2074,6 +2074,152 @@ fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> 
     options
 }
 
+/// Sparkline series for the pivot measures: for every pivot measure with
+/// `sparklineSettings` the points are grouped by the pivot row dimensions and the granularity.
+async fn build_pivot_sparklines(
+    state: &Arc<AppState>,
+    scope: &RequestScope,
+    dataset: &str,
+    revision: &Value,
+    dataset_fields: &Value,
+    params: &Value,
+    shared: &Value,
+) -> Option<crate::pivot_engine::PivotSparklines> {
+    let row_items = crate::pivot_engine::placeholder_items(shared, "rows");
+    let dim_items: Vec<&Value> = row_items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("DIMENSION"))
+        .collect();
+    if dim_items.is_empty() {
+        return None;
+    }
+    let mut candidates = crate::pivot_engine::placeholder_items(shared, "columns");
+    candidates.extend(crate::pivot_engine::placeholder_items(shared, "rows"));
+    candidates.extend(crate::pivot_engine::placeholder_items(shared, "measures"));
+    let mut out = crate::pivot_engine::PivotSparklines::default();
+    for item in candidates {
+        if item.get("type").and_then(Value::as_str) != Some("MEASURE") {
+            continue;
+        }
+        if !item
+            .pointer("/sparklineSettings/enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(guid) = item.get("guid").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(date_guid) = item
+            .pointer("/sparklineSettings/dateGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty())
+        else {
+            continue;
+        };
+        let Some((_dims, rows)) = table_unfold_sparkline_series(
+            state,
+            scope,
+            dataset,
+            revision,
+            dataset_fields,
+            params,
+            shared,
+            &dim_items,
+            date_guid,
+            &item,
+        )
+        .await
+        else {
+            continue;
+        };
+        let rows: std::collections::HashMap<String, (Vec<String>, Vec<Value>)> = rows
+            .into_iter()
+            .map(|(key, points)| {
+                let dates: Vec<String> = points.iter().map(|(date, _)| date.clone()).collect();
+                let values: Vec<Value> = points.iter().map(|(_, value)| value.clone()).collect();
+                (key, (dates, values))
+            })
+            .collect();
+        let mut options = table_sparkline_view_options(&item);
+        options.insert(
+            "name".to_string(),
+            item.get("title").cloned().unwrap_or(Value::Null),
+        );
+        options.insert("formatting".to_string(), table_format_options(&item));
+        // The second combo layer, when configured, is queried on its own granularity.
+        let mut secondary: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
+        if let Some(secondary_guid) = item
+            .pointer("/sparklineSettings/secondaryGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty())
+        {
+            if secondary_guid != guid {
+                let secondary_field = dataset_fields.as_array().and_then(|fields| {
+                    fields.iter().find(|field| {
+                        field
+                            .get("id")
+                            .or_else(|| field.get("guid"))
+                            .and_then(Value::as_str)
+                            == Some(secondary_guid)
+                    })
+                });
+                if let Some(secondary_field) = secondary_field {
+                    let secondary_date = item
+                        .pointer("/sparklineSettings/secondaryDateGuid")
+                        .and_then(Value::as_str)
+                        .filter(|guid| !guid.is_empty())
+                        .unwrap_or(date_guid);
+                    let secondary_item = json!({
+                        "guid": secondary_guid,
+                        "title": secondary_field.get("title").cloned().unwrap_or(Value::Null),
+                        "type": "MEASURE",
+                        "data_type": secondary_field.get("data_type").cloned().unwrap_or_else(|| json!("float")),
+                        "aggregation": secondary_field.get("aggregation").cloned().unwrap_or_else(|| json!("sum")),
+                    });
+                    if let Some((_, second_rows)) = table_unfold_sparkline_series(
+                        state,
+                        scope,
+                        dataset,
+                        revision,
+                        dataset_fields,
+                        params,
+                        shared,
+                        &dim_items,
+                        secondary_date,
+                        &secondary_item,
+                    )
+                    .await
+                    {
+                        for (key, points) in second_rows {
+                            secondary.insert(
+                                key,
+                                points.into_iter().map(|(_, value)| value).collect(),
+                            );
+                        }
+                    }
+                    if let Some(title) = secondary_field.get("title").and_then(Value::as_str) {
+                        options
+                            .entry("secondaryTitle".to_string())
+                            .or_insert_with(|| json!(title));
+                    }
+                }
+            }
+        }
+        out.by_field.insert(
+            guid.to_string(),
+            crate::pivot_engine::PivotSparklineSeries {
+                options,
+                rows,
+                secondary,
+            },
+        );
+    }
+    (!out.by_field.is_empty()).then_some(out)
+}
+
 /// `getBarSettingsViewOptions`.
 fn table_bars_view_options(
     item: &Value,
@@ -5063,7 +5209,17 @@ async fn run_rust_pivot(
     }
     let fetch_ended = std::time::Instant::now();
     let build_started = std::time::Instant::now();
-    let data = crate::pivot_engine::build_data(shared, &params, &body, lang)
+    let sparklines = build_pivot_sparklines(
+        state,
+        scope,
+        dataset,
+        &revision,
+        &dataset_fields,
+        &params,
+        shared,
+    )
+    .await;
+    let data = crate::pivot_engine::build_data(shared, &params, &body, lang, sparklines.as_ref())
         .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?;
     let rows_length = data
         .get("rows")
