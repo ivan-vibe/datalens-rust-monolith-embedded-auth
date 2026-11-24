@@ -3527,14 +3527,32 @@ fn apply_pivot_sparkline(
         .get(&full_key)
         .or_else(|| series.secondary.get(&row_key))
     {
-        cell.insert("secondary".to_string(), Value::Array(second.clone()));
-        if let Some(dates) = series
+        let second_dates = series
             .secondary_dates
             .get(&full_key)
-            .or_else(|| series.secondary_dates.get(&row_key))
-        {
-            cell.insert("secondaryDates".to_string(), json!(dates));
-        }
+            .or_else(|| series.secondary_dates.get(&row_key));
+        // Align the second layer to the main periods, filling gaps with zeroes.
+        let aligned: Vec<Value> = match second_dates {
+            Some(second_dates) if !dates.is_empty() => {
+                let by_date: std::collections::HashMap<&str, &Value> = second_dates
+                    .iter()
+                    .zip(second.iter())
+                    .map(|(date, value)| (date.as_str(), value))
+                    .collect();
+                dates
+                    .iter()
+                    .map(|date| {
+                        by_date
+                            .get(date.as_str())
+                            .map(|value| (*value).clone())
+                            .unwrap_or_else(|| json!(0))
+                    })
+                    .collect()
+            }
+            _ => second.clone(),
+        };
+        cell.insert("secondary".to_string(), Value::Array(aligned));
+        cell.insert("secondaryDates".to_string(), json!(dates));
     }
     for (key, value) in &series.options {
         cell.insert(key.clone(), value.clone());

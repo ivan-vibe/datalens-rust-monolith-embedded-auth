@@ -3646,18 +3646,56 @@ fn table_build_data(
                             .collect::<Vec<_>>()
                             .join("\u{1f}");
                         if let Some(second) = series.get(&key) {
-                            cell.insert(
-                                "secondary".to_string(),
-                                Value::Array(
-                                    second.iter().map(|(_, value)| value.clone()).collect(),
-                                ),
-                            );
-                            // The second layer may use its own granularity, so its periods are
-                            // sent as well and the tooltip aligns the values by date.
-                            cell.insert(
-                                "secondaryDates".to_string(),
-                                Value::Array(second.iter().map(|(date, _)| json!(date)).collect()),
-                            );
+                            // The second measure may have data in fewer periods; align it to the
+                            // main series and fill the gaps with zeroes so both layers cover
+                            // the same timeline.
+                            let main_dates: Vec<String> = cell
+                                .get("dates")
+                                .and_then(Value::as_array)
+                                .map(|dates| {
+                                    dates
+                                        .iter()
+                                        .map(|date| table_string(date))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if main_dates.is_empty() {
+                                cell.insert(
+                                    "secondary".to_string(),
+                                    Value::Array(
+                                        second.iter().map(|(_, value)| value.clone()).collect(),
+                                    ),
+                                );
+                                cell.insert(
+                                    "secondaryDates".to_string(),
+                                    Value::Array(
+                                        second.iter().map(|(date, _)| json!(date)).collect(),
+                                    ),
+                                );
+                            } else {
+                                let by_date: std::collections::HashMap<&str, &Value> = second
+                                    .iter()
+                                    .map(|(date, value)| (date.as_str(), value))
+                                    .collect();
+                                cell.insert(
+                                    "secondary".to_string(),
+                                    Value::Array(
+                                        main_dates
+                                            .iter()
+                                            .map(|date| {
+                                                by_date
+                                                    .get(date.as_str())
+                                                    .map(|value| (*value).clone())
+                                                    .unwrap_or_else(|| json!(0))
+                                            })
+                                            .collect(),
+                                    ),
+                                );
+                                cell.insert(
+                                    "secondaryDates".to_string(),
+                                    json!(main_dates),
+                                );
+                            }
                         }
                     }
                 }
