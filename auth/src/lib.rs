@@ -13,7 +13,7 @@ mod db;
 mod guards;
 mod http;
 mod ids;
-mod jwt;
+pub mod jwt;
 mod models;
 mod password;
 mod ratelimit;

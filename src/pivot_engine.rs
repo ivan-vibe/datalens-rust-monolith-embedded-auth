@@ -5071,7 +5071,7 @@ mod pivot_forms_tests {
 
     #[test]
     fn grand_totals_go_to_the_footer_and_are_labelled() {
-        let data = build_data(&totals_shared(), &json!({}), &totals_response(), "ru").unwrap();
+        let data = build_data(&totals_shared(), &json!({}), &totals_response(), "ru", None).unwrap();
         let rows = data.get("rows").and_then(Value::as_array).unwrap();
         let footer = data.get("footer").and_then(Value::as_array).unwrap();
         assert_eq!(rows.len(), 1, "the grand-total row is moved to the footer: {data}");
@@ -5104,7 +5104,7 @@ mod pivot_forms_tests {
 
     #[test]
     fn totals_labels_follow_the_chart_language() {
-        let data = build_data(&totals_shared(), &json!({}), &totals_response(), "en").unwrap();
+        let data = build_data(&totals_shared(), &json!({}), &totals_response(), "en", None).unwrap();
         let footer = data.get("footer").and_then(Value::as_array).unwrap();
         assert_eq!(footer[0]["cells"][0]["value"], json!("Total"), "{data}");
         let head = data.get("head").and_then(Value::as_array).unwrap();
@@ -5441,7 +5441,7 @@ mod pivot_forms_tests {
             settings_fields(),
             settings_structure(None),
         );
-        let data = build_data(&shared, &json!({}), &response, "ru").unwrap();
+        let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let cell = cell_for_field(&data, "m1");
         assert_eq!(cell["type"], json!("number"));
         assert_eq!(cell["value"], json!(10));
@@ -5473,7 +5473,7 @@ mod pivot_forms_tests {
             settings_fields(),
             settings_structure(None),
         );
-        let data = build_data(&shared, &json!({}), &response, "ru").unwrap();
+        let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let positive = data["rows"][0]["cells"]
             .as_array()
             .unwrap()
@@ -5517,7 +5517,7 @@ mod pivot_forms_tests {
             settings_fields(),
             settings_structure(None),
         );
-        let data = build_data(&shared, &json!({}), &response, "ru").unwrap();
+        let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         assert_eq!(data["rows"][0]["cells"][1]["barColor"], json!("rgb(0, 68, 163)"));
         assert_eq!(data["rows"][1]["cells"][1]["barColor"], json!("rgb(140, 203, 255)"));
     }
@@ -5558,7 +5558,7 @@ mod pivot_forms_tests {
                 "role_spec": {"role": "pivot_annotation", "annotation_type": "background-color"}
             }))),
         );
-        let data = build_data(&shared, &json!({}), &response, "ru").unwrap();
+        let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let first = cell_for_field(&data, "m1");
         assert_eq!(first["colorKey"], json!("0"));
         assert_eq!(first["css"]["backgroundColor"], json!("rgb(0, 68, 163)"));
@@ -5598,7 +5598,7 @@ mod pivot_forms_tests {
                 "role_spec": {"role": "pivot_annotation", "annotation_type": "background-color"}
             }))),
         );
-        let data = build_data(&shared, &json!({}), &response, "ru").unwrap();
+        let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         assert_eq!(data["rows"][0]["cells"][1]["css"]["backgroundColor"], json!("#FF3D64"));
         assert_eq!(data["rows"][1]["cells"][1]["css"]["backgroundColor"], json!("#8AD554"));
     }

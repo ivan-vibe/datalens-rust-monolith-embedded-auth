@@ -46,7 +46,7 @@ impl RequestScope {
 /// `{"accessToken": "...", "refreshToken": "..."}`. `/api/run` is proxied by nginx
 /// straight to this service, so the cookie is the only credential the browser sends;
 /// data-api needs it as `Authorization: Bearer`.
-fn access_token_from_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn access_token_from_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
     let cookie = headers
         .get(axum::http::header::COOKIE)
         .and_then(|value| value.to_str().ok())?;
@@ -4921,10 +4921,13 @@ async fn run_table_shared(
     // so the per-point values come from one more query grouped by dimensions + granularity.
     // One granularity query per sparkline column: two sparklines in one table may show
     // different measures (Sales, Orders, ...) and must not share one series.
-    let mut sparkline_series: std::collections::HashMap<
-        String,
-        (Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>),
-    > = std::collections::HashMap::new();
+    // Collect the series queries first, then run them together: the columns only depend on
+    // each other through the cache below, so awaiting them one by one wasted the whole
+    // latency of N-1 queries. Rust's `join_all` keeps this in one task (no spawn, no
+    // `'static` bound), and a dedupe map keeps two columns on the same measure from
+    // issuing the same query twice.
+    let mut targets: Vec<(String, Value, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for column in &columns {
         let Some(date_guid) = column
             .pointer("/sparklineSettings/dateGuid")
@@ -4940,17 +4943,17 @@ async fn run_table_shared(
             .pointer("/sparklineSettings/secondaryGuid")
             .and_then(Value::as_str)
             .filter(|guid| !guid.is_empty());
-        // The combo column needs one query per layer: its own measure and the overlaid one.
         let secondary_date = column
             .pointer("/sparklineSettings/secondaryDateGuid")
             .and_then(Value::as_str)
             .filter(|guid| !guid.is_empty())
             .unwrap_or(date_guid)
             .to_string();
-        let mut targets: Vec<(String, Value, String)> =
-            vec![(measure_guid.to_string(), (*column).clone(), date_guid.to_string())];
+        if seen.insert(format!("{measure_guid}\u{1f}{date_guid}")) {
+            targets.push((measure_guid.to_string(), (*column).clone(), date_guid.to_string()));
+        }
         if let Some(secondary_guid) = secondary_guid {
-            if secondary_guid != measure_guid {
+            if secondary_guid != measure_guid && seen.insert(format!("{secondary_guid}\u{1f}{secondary_date}")) {
                 if let Some(fields) = dataset_fields.as_array() {
                     if let Some(field) = fields.iter().find(|field| {
                         field
@@ -4965,31 +4968,42 @@ async fn run_table_shared(
                             "type": "MEASURE",
                             "data_type": field.get("data_type").cloned().unwrap_or_else(|| json!("float")),
                             "aggregation": field.get("aggregation").cloned().unwrap_or_else(|| json!("sum")),
-                        }), secondary_date.clone()));
+                        }), secondary_date));
                     }
                 }
             }
         }
-        for (key, measure, target_date) in targets {
-            if sparkline_series.contains_key(&key) {
-                continue;
-            }
-            if let Some(series) = table_unfold_sparkline_series(
+    }
+    let revision_ref = &revision;
+    let dataset_fields_ref = &dataset_fields;
+    let expanded_ref = &expanded;
+    let columns_ref: &[&Value] = &columns;
+    let fetched = futures::future::join_all(targets.into_iter().map(
+        move |(key, measure, target_date)| async move {
+            let series = table_unfold_sparkline_series(
                 state,
                 scope,
                 dataset,
-                &revision,
-                &dataset_fields,
+                revision_ref,
+                dataset_fields_ref,
                 params,
-                &expanded,
-                &columns,
+                expanded_ref,
+                columns_ref,
                 &target_date,
                 &measure,
             )
-            .await
-            {
-                sparkline_series.insert(key, series);
-            }
+            .await;
+            (key, series)
+        },
+    ))
+    .await;
+    let mut sparkline_series: std::collections::HashMap<
+        String,
+        (Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>),
+    > = std::collections::HashMap::new();
+    for (key, series) in fetched {
+        if let Some(series) = series {
+            sparkline_series.insert(key, series);
         }
     }
     let sparkline_series = (!sparkline_series.is_empty()).then_some(sparkline_series);

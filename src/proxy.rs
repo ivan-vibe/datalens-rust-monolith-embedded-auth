@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::serve::ListenerExt;
 use axum::middleware;
+use axum::middleware::Next;
 use axum::Router;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -54,6 +55,8 @@ pub async fn serve(port: u16, _data_api: u16, _us: u16, _engine: u16) -> std::io
     // Apply after `fallback`: `/private/*` is served by the fallback dispatcher, and a layer
     // installed before the fallback does not wrap it.
     let app = app.layer(middleware::from_fn(internal_only));
+    // `internal_only` runs first for /private/*; the token guard covers chart/diagnostics paths.
+    let app = app.layer(middleware::from_fn(require_token));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     // Port chosen by the process, not by a container port map: `PUBLIC_PORT=0` asks the
     // OS for a free port and the bound port is reported (stdout line + `DL_PORTS_FILE`
@@ -188,6 +191,70 @@ fn public_timeout() -> Option<Duration> {
     })
 }
 
+
+/// Routes that must not be reachable without a valid access token when auth is on.
+fn needs_token(path: &str) -> bool {
+    path.starts_with("/api/run")
+        || path.starts_with("/ui/run")
+        || path.starts_with("/debug/")
+        || path == "/metrics"
+        || path == "/pool"
+        || path == "/api-docs"
+        || path.starts_with("/api-docs/")
+}
+
+fn auth_is_enabled() -> bool {
+    std::env::var("AUTH_ENABLED")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(true)
+}
+
+/// The signing keys live in the same environment as the embedded auth service.
+fn jwt_verifier() -> Option<&'static datalens_auth_rs::jwt::Jwt> {
+    static VERIFIER: OnceLock<Option<datalens_auth_rs::jwt::Jwt>> = OnceLock::new();
+    VERIFIER
+        .get_or_init(|| {
+            let private = std::env::var("TOKEN_PRIVATE_KEY").ok()?;
+            let public = std::env::var("TOKEN_PUBLIC_KEY").ok()?;
+            datalens_auth_rs::jwt::Jwt::new(&private, &public, 0).ok()
+        })
+        .as_ref()
+}
+
+fn unauthorized() -> Response {
+    let body = serde_json::json!({
+        "code": "US.AUTH.UNAUTHORIZED_ACCESS",
+        "message": "Unauthorized access"
+    });
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Chart and diagnostics routes answer with chart metadata and pool stats, so they need a
+/// verified user token: an anonymous caller must not even learn the shape of a chart.
+async fn require_token(request: Request, next: Next) -> Response {
+    if !auth_is_enabled() || !needs_token(request.uri().path()) {
+        return next.run(request).await;
+    }
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_string)
+        .or_else(|| crate::pipeline::access_token_from_cookie(request.headers()));
+    let Some(token) = token else {
+        return unauthorized();
+    };
+    match jwt_verifier() {
+        Some(jwt) if jwt.verify_access(&token).is_ok() => next.run(request).await,
+        _ => unauthorized(),
+    }
+}
+
 async fn forward(request: Request) -> Response {
     // Borrow the path for the dispatch decision: no `String` allocation per request.
     let path = request.uri().path();
@@ -241,6 +308,24 @@ mod tests {
 
     fn cidrs(raw: &str) -> Vec<Cidr> {
         raw.split(',').filter_map(Cidr::parse).collect()
+    }
+
+    #[test]
+    fn chart_and_diagnostics_routes_need_a_token() {
+        for path in [
+            "/api/run",
+            "/api/run/batch",
+            "/ui/run",
+            "/debug/cache",
+            "/metrics",
+            "/pool",
+            "/api-docs",
+        ] {
+            assert!(needs_token(path), "{path} must require a token");
+        }
+        for path in ["/ping", "/v1/entries", "/api/v1/datasets/x", "/private/x", "/"] {
+            assert!(!needs_token(path), "{path} is guarded elsewhere");
+        }
     }
 
     #[test]
