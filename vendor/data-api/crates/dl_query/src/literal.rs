@@ -183,7 +183,9 @@ impl Dialect {
             // ClickHouse has no implicit string -> date cast in comparisons.
             Self::ClickHouse => {
                 if dtype.native().base() == dfl_native::DataType::Date {
-                    format!("toDate32({quoted})")
+                    // `toDate32` cannot parse a timestamp: reduce `...T00:00:00.000Z` to the day.
+                    let date = clickhouse_date_text(text);
+                    format!("toDate32({})", self.render_string(&date))
                 } else {
                     format!("toDateTime({quoted})")
                 }
@@ -193,6 +195,19 @@ impl Dialect {
             _ => format!("CAST({quoted} AS {})", sql_type_name(dtype)),
         }
     }
+}
+
+/// A JSON timestamp reduced to the date part ClickHouse's `toDate32` parses: it accepts
+/// `2026-11-23`, not the `2026-11-23T00:00:00.000Z` the charts engine sends for a filter.
+fn clickhouse_date_text(text: &str) -> String {
+    let value = text.trim();
+    if let Some((date, _rest)) = value.split_once('T') {
+        return date.to_string();
+    }
+    if value.len() > 10 && value.as_bytes().get(10) == Some(&b' ') {
+        return value[..10].to_string();
+    }
+    value.to_string()
 }
 
 /// A JSON timestamp in the spelling ClickHouse's `toDateTime` parses and SQLAlchemy produces:
@@ -358,6 +373,31 @@ mod tests {
         assert!(Dialect::Postgres
             .render_literal(&json!("abc"), int)
             .is_err());
+    }
+
+    #[test]
+    fn a_date_filter_with_a_timestamp_is_reduced_to_the_day_on_clickhouse() {
+        // The charts engine sends an ISO timestamp for a date filter; `toDate32` only parses
+        // `YYYY-MM-DD`, so `toDate32('2026-11-23T00:00:00.000Z')` fails with CANNOT_PARSE_TEXT.
+        let date = DataType::parse("DATE").unwrap();
+        assert_eq!(
+            Dialect::ClickHouse
+                .render_literal(&json!("2026-11-23T00:00:00.000Z"), date)
+                .unwrap(),
+            "toDate32('2026-11-23')"
+        );
+        assert_eq!(
+            Dialect::ClickHouse
+                .render_literal(&json!("2026-11-23T23:59:59.999Z"), date)
+                .unwrap(),
+            "toDate32('2026-11-23')"
+        );
+        assert_eq!(
+            Dialect::ClickHouse
+                .render_literal(&json!("2026-11-23 00:00:00"), date)
+                .unwrap(),
+            "toDate32('2026-11-23')"
+        );
     }
 
     #[test]
