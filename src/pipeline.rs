@@ -2159,6 +2159,8 @@ async fn build_pivot_sparklines(
         // The second combo layer, when configured, is queried on its own granularity.
         let mut secondary: std::collections::HashMap<String, Vec<Value>> =
             std::collections::HashMap::new();
+        let mut secondary_dates: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         if let Some(secondary_guid) = item
             .pointer("/sparklineSettings/secondaryGuid")
             .and_then(Value::as_str)
@@ -2202,10 +2204,13 @@ async fn build_pivot_sparklines(
                     .await
                     {
                         for (key, points) in second_rows {
+                            let dates: Vec<String> =
+                                points.iter().map(|(date, _)| date.clone()).collect();
                             secondary.insert(
-                                key,
+                                key.clone(),
                                 points.into_iter().map(|(_, value)| value).collect(),
                             );
+                            secondary_dates.insert(key, dates);
                         }
                     }
                     if let Some(title) = secondary_field.get("title").and_then(Value::as_str) {
@@ -2222,6 +2227,7 @@ async fn build_pivot_sparklines(
                 options,
                 rows,
                 secondary,
+                secondary_dates,
             },
         );
     }
@@ -3645,6 +3651,12 @@ fn table_build_data(
                                 Value::Array(
                                     second.iter().map(|(_, value)| value.clone()).collect(),
                                 ),
+                            );
+                            // The second layer may use its own granularity, so its periods are
+                            // sent as well and the tooltip aligns the values by date.
+                            cell.insert(
+                                "secondaryDates".to_string(),
+                                Value::Array(second.iter().map(|(date, _)| json!(date)).collect()),
                             );
                         }
                     }

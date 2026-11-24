@@ -850,6 +850,7 @@ pub struct PivotSparklineSeries {
     pub options: serde_json::Map<String, Value>,
     pub rows: std::collections::HashMap<String, (Vec<String>, Vec<Value>)>,
     pub secondary: std::collections::HashMap<String, Vec<Value>>,
+    pub secondary_dates: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[derive(Default, Clone)]
@@ -3527,6 +3528,13 @@ fn apply_pivot_sparkline(
         .or_else(|| series.secondary.get(&row_key))
     {
         cell.insert("secondary".to_string(), Value::Array(second.clone()));
+        if let Some(dates) = series
+            .secondary_dates
+            .get(&full_key)
+            .or_else(|| series.secondary_dates.get(&row_key))
+        {
+            cell.insert("secondaryDates".to_string(), json!(dates));
+        }
     }
     for (key, value) in &series.options {
         cell.insert(key.clone(), value.clone());
