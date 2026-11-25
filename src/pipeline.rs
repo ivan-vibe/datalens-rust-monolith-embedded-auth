@@ -2191,6 +2191,7 @@ async fn build_pivot_sparklines(
                             == Some(secondary_guid)
                     })
                 });
+                let local_secondary = crate::pipeline::chart_measure_item(shared, secondary_guid);
                 if let Some(secondary_field) = secondary_field {
                     let secondary_date = item
                         .pointer("/sparklineSettings/secondaryDateGuid")
@@ -2229,6 +2230,41 @@ async fn build_pivot_sparklines(
                         }
                     }
                     if let Some(title) = secondary_field.get("title").and_then(Value::as_str) {
+                        options
+                            .entry("secondaryTitle".to_string())
+                            .or_insert_with(|| json!(title));
+                    }
+                } else if let Some(measure) = local_secondary.clone() {
+                    let secondary_date = item
+                        .pointer("/sparklineSettings/secondaryDateGuid")
+                        .and_then(Value::as_str)
+                        .filter(|guid| !guid.is_empty())
+                        .unwrap_or(date_guid);
+                    if let Some((_, second_rows)) = table_unfold_sparkline_series(
+                        state,
+                        scope,
+                        dataset,
+                        revision,
+                        dataset_fields,
+                        params,
+                        shared,
+                        &dim_items,
+                        secondary_date,
+                        &measure,
+                    )
+                    .await
+                    {
+                        for (key, points) in second_rows {
+                            let dates: Vec<String> =
+                                points.iter().map(|(date, _)| date.clone()).collect();
+                            secondary.insert(
+                                key.clone(),
+                                points.into_iter().map(|(_, value)| value).collect(),
+                            );
+                            secondary_dates.insert(key, dates);
+                        }
+                    }
+                    if let Some(title) = measure.get("fakeTitle").and_then(Value::as_str) {
                         options
                             .entry("secondaryTitle".to_string())
                             .or_insert_with(|| json!(title));
@@ -4887,6 +4923,34 @@ fn sanitize_validation_marks(text: &str) -> String {
     value.trim().to_string()
 }
 
+/// A chart-level (local) measure: its definition lives in the visualization placeholders or
+/// in `updates`, not in the dataset schema. The sparkline's second layer must accept it too.
+fn chart_measure_item(shared: &Value, guid: &str) -> Option<Value> {
+    if let Some(placeholders) = shared
+        .pointer("/visualization/placeholders")
+        .and_then(Value::as_array)
+    {
+        for placeholder in placeholders {
+            if let Some(items) = placeholder.get("items").and_then(Value::as_array) {
+                for item in items {
+                    if item.get("guid").and_then(Value::as_str) == Some(guid) {
+                        return Some(item.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(updates) = shared.get("updates").and_then(Value::as_array) {
+        for update in updates {
+            let field = update.get("field")?;
+            if field.get("guid").and_then(Value::as_str) == Some(guid) {
+                return Some(field.clone());
+            }
+        }
+    }
+    None
+}
+
 fn heal_chart_fields(shared: &Value, dataset_fields: &Value) -> Value {
     let Some(fields) = dataset_fields.as_array() else {
         return shared.clone();
@@ -5144,6 +5208,8 @@ async fn run_table_shared(
         }
         if let Some(secondary_guid) = secondary_guid {
             if secondary_guid != measure_guid && seen.insert(format!("{secondary_guid}\u{1f}{secondary_date}")) {
+                let local_measure = crate::pipeline::chart_measure_item(&expanded, secondary_guid);
+                let mut pushed = false;
                 if let Some(fields) = dataset_fields.as_array() {
                     if let Some(field) = fields.iter().find(|field| {
                         field
@@ -5158,7 +5224,13 @@ async fn run_table_shared(
                             "type": "MEASURE",
                             "data_type": field.get("data_type").cloned().unwrap_or_else(|| json!("float")),
                             "aggregation": field.get("aggregation").cloned().unwrap_or_else(|| json!("sum")),
-                        }), secondary_date));
+                        }), secondary_date.clone()));
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    if let Some(measure) = local_measure {
+                        targets.push((secondary_guid.to_string(), measure, secondary_date));
                     }
                 }
             }
