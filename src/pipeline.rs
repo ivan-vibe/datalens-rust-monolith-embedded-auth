@@ -2037,6 +2037,19 @@ async fn table_unfold_sparkline_series(
 ///
 /// The settings live next to `barsSettings` in the column item, so flat and pivot tables use
 /// one and the same switch: `view: "sparkline"`.
+/// The name the chart shows for a field: `fakeTitle` (renamed local field) first, then the
+/// title; internal `title-<guid>` placeholders are never shown to the user.
+fn table_field_display_title(item: &Value) -> Option<String> {
+    let fake = item
+        .get("fakeTitle")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let title = item.get("title").and_then(Value::as_str);
+    fake.or(title)
+        .filter(|value| !value.is_empty() && !value.starts_with("title-"))
+        .map(str::to_string)
+}
+
 fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> {
     let settings = item
         .get("sparklineSettings")
@@ -2066,6 +2079,9 @@ fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> 
             .and_then(Value::as_i64)
             .unwrap_or(30)),
     );
+    if let Some(name) = table_field_display_title(item) {
+        options.insert("name".to_string(), json!(name));
+    }
     for key in ["layerOrder", "tooltips", "wafflePoints", "layer1Kind", "layer1Color", "layer2Kind", "layer2Color", "secondaryTitle", "granularityTitle", "secondaryDateTitle", "totalMode"] {
         if let Some(value) = settings.get(key) {
             options.insert(key.to_string(), value.clone());
@@ -2151,10 +2167,9 @@ async fn build_pivot_sparklines(
             })
             .collect();
         let mut options = table_sparkline_view_options(&item);
-        options.insert(
-            "name".to_string(),
-            item.get("title").cloned().unwrap_or(Value::Null),
-        );
+        if let Some(name) = table_field_display_title(&item) {
+            options.insert("name".to_string(), json!(name));
+        }
         options.insert("formatting".to_string(), table_format_options(&item));
         // The second combo layer, when configured, is queried on its own granularity.
         let mut secondary: std::collections::HashMap<String, Vec<Value>> =
@@ -4852,6 +4867,26 @@ async fn run_rust_table(
 /// source is re-created: the chart keeps the old field guids and avatar ids. Re-attach the
 /// chart fields to the current dataset by title and move local fields onto an existing
 /// avatar, so the user does not have to open and re-save every field.
+/// Titles and formulas may carry the wizard's validation marks (`✅`, `⚠️`, `❌`) baked in:
+/// a formula like `[Название ключа ✅]` then refers to a field that does not exist under that
+/// name and data-api rejects the whole chart. Strip the marks from the chart config copy.
+fn sanitize_validation_marks(text: &str) -> String {
+    let mut value = text
+        .replace('✅', "")
+        .replace('⚠', "")
+        .replace('❌', "")
+        .replace('\u{fe0f}', "");
+    // `[Название ключа ✅]` becomes `[Название ключа ]`; the space before the bracket makes
+    // the identifier unknown, so collapse the whitespace inside the brackets too.
+    while value.contains(" ]") {
+        value = value.replace(" ]", "]");
+    }
+    while value.contains("[ ") {
+        value = value.replace("[ ", "[");
+    }
+    value.trim().to_string()
+}
+
 fn heal_chart_fields(shared: &Value, dataset_fields: &Value) -> Value {
     let Some(fields) = dataset_fields.as_array() else {
         return shared.clone();
@@ -4910,6 +4945,10 @@ fn heal_chart_fields(shared: &Value, dataset_fields: &Value) -> Value {
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let clean = sanitize_validation_marks(&title);
+                if clean != title {
+                    object.insert("title".to_string(), json!(clean));
+                }
                 if let Some(guid) = by_title.get(&title) {
                     object.insert("guid".to_string(), json!(guid));
                 }
@@ -4922,6 +4961,14 @@ fn heal_chart_fields(shared: &Value, dataset_fields: &Value) -> Value {
     if let Some(updates) = out.get_mut("updates").and_then(Value::as_array_mut) {
         for update in updates {
             if let Some(field) = update.get_mut("field").and_then(Value::as_object_mut) {
+                for key in ["title", "formula", "fakeTitle", "originalFormula", "source"] {
+                    if let Some(value) = field.get(key).and_then(Value::as_str) {
+                        let clean = sanitize_validation_marks(value);
+                        if clean != value {
+                            field.insert(key.to_string(), json!(clean));
+                        }
+                    }
+                }
                 let is_local = field
                     .get("local")
                     .and_then(Value::as_bool)
