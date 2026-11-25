@@ -3579,9 +3579,14 @@ fn table_build_data(
             cell.insert("fieldId".to_string(), json!(guid));
             if raw.is_null() {
                 cell.insert("value".to_string(), raw);
-            } else if column_sparkline.get(column_index).copied().unwrap_or(false) {
+            } else if column_sparkline.get(column_index).copied().unwrap_or(false)
+                && (data_type.starts_with("array_")
+                    || sparkline_series.and_then(|map| map.get(guid)).is_some())
+            {
                 // A column with `sparklineSettings.dateGuid` gets its series from the
-                // granularity query; an array field falls back to its own value.
+                // granularity query; an array field falls back to its own value. When the
+                // granularity field is unknown (deleted or a string) the query yields no
+                // series and the cell must stay a plain number, not an empty sparkline.
                 let unfolded = sparkline_series
                     .and_then(|map| map.get(guid))
                     .and_then(|(dims, series)| {

@@ -797,8 +797,24 @@ impl<'a> Codegen<'a> {
     fn render_binary(&self, op: BinOp, left: &Item, right: &Item) -> Result<Rendered, String> {
         let prec = op.precedence();
         let left = self.render(left, prec)?;
-        let right = self.render(right, prec + 1)?;
-        self.apply_template(op.name(), &[left, right], prec)
+        let mut right = self.render(right, prec + 1)?;
+        // A zero denominator aborts the whole query in ClickHouse/PostgreSQL
+        // ("Division by zero"), while a chart should show 0 for that cell. The guard is put
+        // on the rendered denominator (so the template keeps its implicit casts) and the
+        // NULL result of a guarded division is folded to 0.
+        let guarded = matches!(op, BinOp::Div | BinOp::Mod);
+        if guarded {
+            right.sql = format!("NULLIF({}, 0)", right.sql);
+        }
+        let base = self.apply_template(op.name(), &[left, right], prec)?;
+        if guarded {
+            let sql = match self.dialect {
+                Dialect::ClickHouse => format!("ifNull({}, 0)", base.sql),
+                _ => format!("COALESCE({}, 0)", base.sql),
+            };
+            return Ok(Rendered { sql, ..base });
+        }
+        Ok(base)
     }
 
     /// The SQL of `NOT item`, where `None` means "SQLAlchemy would wrap it in `NOT (...)`".
@@ -2681,6 +2697,22 @@ mod tests {
         let compiled = compile_named(&item, Dialect::Postgres, &fields, &FieldNames::new()).unwrap();
         assert_eq!(compiled.sql, "string_agg(name, ',')");
         assert_eq!(compiled.data_type, DataType::String);
+    }
+
+    #[test]
+    fn division_and_modulo_are_guarded_against_zero() {
+        let mut fields = FieldTypes::new();
+        fields.insert("a".to_string(), DataType::Float);
+        fields.insert("b".to_string(), DataType::Float);
+        let item = crate::parse_formula("[a] / [b]").unwrap();
+        let ch = compile_named(&item, Dialect::ClickHouse, &fields, &FieldNames::new()).unwrap();
+        assert!(ch.sql.contains("NULLIF"), "{}", ch.sql);
+        assert!(ch.sql.contains("ifNull"), "{}", ch.sql);
+        let pg = compile_named(&item, Dialect::Postgres, &fields, &FieldNames::new()).unwrap();
+        assert!(pg.sql.contains("COALESCE"), "{}", pg.sql);
+        let modulo = crate::parse_formula("[a] % [b]").unwrap();
+        let ch_mod = compile_named(&modulo, Dialect::ClickHouse, &fields, &FieldNames::new()).unwrap();
+        assert!(ch_mod.sql.contains("NULLIF"), "{}", ch_mod.sql);
     }
 
     #[test]

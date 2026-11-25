@@ -203,8 +203,10 @@ fn percent_in_a_template_is_not_escaped() {
     // The registry keeps the templates as SQLAlchemy renders them, where the DBAPI's `%`
     // paramstyle doubles every `%`: the modulo operator and a `LIKE` pattern would otherwise
     // reach the server as `%%`.
-    assert_eq!(sql("[i] % 2", "postgres"), "i % 2");
-    assert_eq!(sql("[f] % 2.5", "mysql"), "f % 2.5");
+    // Division/modulo by zero is guarded (see `division_and_modulo_are_guarded_against_zero`):
+    // the operator keeps its spelling, the denominator gets `NULLIF(..., 0)`.
+    assert_eq!(sql("[i] % 2", "postgres"), "COALESCE(i % NULLIF(2, 0), 0)");
+    assert_eq!(sql("[f] % 2.5", "mysql"), "COALESCE(f % NULLIF(2.5, 0), 0)");
     assert_eq!(
         sql("CONTAINS([s], 'week')", "clickhouse"),
         "s LIKE '%week%'"
@@ -759,7 +761,7 @@ fn a_substituted_expression_is_rendered_verbatim() {
     let compiled = compile_formula_named("[sales] / 2", "postgres", &types, &names).unwrap();
     assert_eq!(
         compiled.sql,
-        "CAST(SUM(t0.\"Sales\") AS DOUBLE PRECISION) / 2"
+        "COALESCE(CAST(SUM(t0.\"Sales\") AS DOUBLE PRECISION) / NULLIF(2, 0), 0)"
     );
 }
 
