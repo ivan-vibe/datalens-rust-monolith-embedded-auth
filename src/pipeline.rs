@@ -4907,13 +4907,10 @@ async fn run_rust_table(
 /// a formula like `[Название ключа ✅]` then refers to a field that does not exist under that
 /// name and data-api rejects the whole chart. Strip the marks from the chart config copy.
 fn sanitize_validation_marks(text: &str) -> String {
-    let mut value = text
-        .replace('✅', "")
-        .replace('⚠', "")
-        .replace('❌', "")
-        .replace('\u{fe0f}', "");
-    // `[Название ключа ✅]` becomes `[Название ключа ]`; the space before the bracket makes
-    // the identifier unknown, so collapse the whitespace inside the brackets too.
+    // Column and field names may legitimately contain the wizard's marks (`✅`, `⚠️`): the
+    // ClickHouse schema of this dataset uses them. Only collapse the whitespace that a
+    // removed mark can leave inside `[name ]`, otherwise data-api cannot find the column.
+    let mut value = text.to_string();
     while value.contains(" ]") {
         value = value.replace(" ]", "]");
     }
@@ -5025,7 +5022,7 @@ fn heal_chart_fields(shared: &Value, dataset_fields: &Value) -> Value {
     if let Some(updates) = out.get_mut("updates").and_then(Value::as_array_mut) {
         for update in updates {
             if let Some(field) = update.get_mut("field").and_then(Value::as_object_mut) {
-                for key in ["title", "formula", "fakeTitle", "originalFormula", "source"] {
+                for key in ["title", "formula", "fakeTitle", "originalFormula"] {
                     if let Some(value) = field.get(key).and_then(Value::as_str) {
                         let clean = sanitize_validation_marks(value);
                         if clean != value {
