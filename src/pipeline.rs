@@ -4848,6 +4848,93 @@ async fn run_rust_table(
 /// fallback (a pivot shape that is not ported is rendered as a flat table so the widget still
 /// shows its data instead of a 501).
 #[allow(clippy::too_many_arguments)]
+/// Charts break with `FIELD.NOT_FOUND` / `unknown source` after a dataset is replaced or a
+/// source is re-created: the chart keeps the old field guids and avatar ids. Re-attach the
+/// chart fields to the current dataset by title and move local fields onto an existing
+/// avatar, so the user does not have to open and re-save every field.
+fn heal_chart_fields(shared: &Value, dataset_fields: &Value) -> Value {
+    let Some(fields) = dataset_fields.as_array() else {
+        return shared.clone();
+    };
+    let mut by_guid: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut by_title: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // (avatars are not exposed by `/fields`; local fields are healed by dropping the id)
+    for field in fields {
+        let guid = field
+            .get("id")
+            .or_else(|| field.get("guid"))
+            .and_then(Value::as_str);
+        if let Some(guid) = guid {
+            by_guid.insert(guid.to_string());
+        }
+        if let Some(title) = field.get("title").and_then(Value::as_str) {
+            if let Some(guid) = guid {
+                by_title.entry(title.trim().to_string()).or_insert(guid.to_string());
+            }
+        }
+    }
+    if by_guid.is_empty() {
+        return shared.clone();
+    }
+    let mut out = shared.clone();
+    if let Some(placeholders) = out
+        .pointer_mut("/visualization/placeholders")
+        .and_then(Value::as_array_mut)
+    {
+        for placeholder in placeholders {
+            let Some(items) = placeholder.get_mut("items").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for item in items {
+                let Some(object) = item.as_object_mut() else {
+                    continue;
+                };
+                let guid = object
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if by_guid.contains(&guid) {
+                    continue;
+                }
+                let is_local = object
+                    .get("local")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_local {
+                    continue;
+                }
+                let title = object
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if let Some(guid) = by_title.get(&title) {
+                    object.insert("guid".to_string(), json!(guid));
+                }
+            }
+        }
+    }
+    // A re-created dataset source gets a new avatar id, and the chart keeps the old one.
+    // The data-api resolves a chart-local field by its source when no avatar is pinned, so
+    // dropping the stale id heals the chart without opening and re-saving every field.
+    if let Some(updates) = out.get_mut("updates").and_then(Value::as_array_mut) {
+        for update in updates {
+            if let Some(field) = update.get_mut("field").and_then(Value::as_object_mut) {
+                let is_local = field
+                    .get("local")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_local {
+                    field.remove("avatar_id");
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn run_table_shared(
     state: &Arc<AppState>,
     shared: &Value,
@@ -4884,6 +4971,7 @@ async fn run_table_shared(
         Ok((fields, revision)) => (fields, revision),
         Err(_) => (Arc::new(json!([])), Arc::new(Value::Null)),
     };
+    let expanded = heal_chart_fields(&expanded, &dataset_fields);
     let request_body = table_request_cached(
         &expanded,
         params,
@@ -5234,6 +5322,8 @@ async fn run_rust_pivot(
     let (dataset_fields, revision) = dataset_fields(state, scope, dataset).await?;
     let params = crate::pivot_engine::resolve_params(params)
         .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot params: {message}")))?;
+    let shared = heal_chart_fields(shared, &dataset_fields);
+    let shared = &shared;
     let request_body =
         crate::pivot_engine::build_request(shared, &params, dataset, &revision, &dataset_fields)
             .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot request: {message}")))?;
