@@ -3584,13 +3584,25 @@ fn apply_pivot_sparkline(
         Some((start, end)) => {
             let mut kept_dates = Vec::new();
             let mut kept_values = Vec::new();
+            let mut parseable = false;
             for (date, value) in dates.iter().zip(values.iter()) {
-                if sparkline_date(date).is_some_and(|day| day >= start && day < end) {
-                    kept_dates.push(date.clone());
-                    kept_values.push(value.clone());
+                match sparkline_date(date) {
+                    Some(day) => {
+                        parseable = true;
+                        if day >= start && day < end {
+                            kept_dates.push(date.clone());
+                            kept_values.push(value.clone());
+                        }
+                    }
+                    // A categorical granularity (`Тип отчета`, manager, ...) has no dates:
+                    // the column period cannot be applied, keep the full categorical series.
+                    None => {
+                        kept_dates.push(date.clone());
+                        kept_values.push(value.clone());
+                    }
                 }
             }
-            if kept_dates.is_empty() {
+            if kept_dates.is_empty() && parseable {
                 // The column period has no points (e.g. a future month): keep the number
                 // instead of falling back to the whole timeline, which looked like a full
                 // year compressed into one cell.
