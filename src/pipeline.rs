@@ -2082,7 +2082,14 @@ fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> 
     if let Some(name) = table_field_display_title(item) {
         options.insert("name".to_string(), json!(name));
     }
-    for key in ["layerOrder", "showTooltips", "wafflePoints", "layer1Kind", "layer1Color", "layer2Kind", "layer2Color", "secondaryTitle", "granularityTitle", "secondaryDateTitle", "totalMode", "limitToColumn", "sortGuid", "sortDirection"] {
+    // Keep the sparkline sort away from the table renderer's own `sortGuid`/`sortDirection`
+    // fields: the table draws a caret for them.
+    for (source, target) in [("sortGuid", "sparklineSortGuid"), ("sortDirection", "sparklineSortDirection")] {
+        if let Some(value) = settings.get(source) {
+            options.insert(target.to_string(), value.clone());
+        }
+    }
+    for key in ["layerOrder", "showTooltips", "wafflePoints", "layer1Kind", "layer1Color", "layer2Kind", "layer2Color", "secondaryTitle", "granularityTitle", "secondaryDateTitle", "totalMode", "limitToColumn"] {
         if let Some(value) = settings.get(key) {
             options.insert(key.to_string(), value.clone());
         }

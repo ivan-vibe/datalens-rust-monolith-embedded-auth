@@ -3616,12 +3616,12 @@ fn apply_pivot_sparkline(
     // table rows: categories can then read high-to-low instead of the natural order.
     let sort_guid = series
         .options
-        .get("sortGuid")
+        .get("sparklineSortGuid")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty());
     let sort_desc = series
         .options
-        .get("sortDirection")
+        .get("sparklineSortDirection")
         .and_then(Value::as_str)
         == Some("desc");
     let (mut dates, mut values) = (dates, values);
