@@ -2176,6 +2176,23 @@ async fn build_pivot_sparklines(
             std::collections::HashMap::new();
         let mut secondary_dates: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
+        let kind = item
+            .pointer("/sparklineSettings/kind")
+            .and_then(Value::as_str)
+            .unwrap_or("bars");
+        if !matches!(kind, "combo" | "stacked") {
+            // A stale `secondaryGuid` must not trigger an extra query for a one-layer kind.
+            out.by_field.insert(
+                guid.to_string(),
+                crate::pivot_engine::PivotSparklineSeries {
+                    rows,
+                    options,
+                    secondary: std::collections::HashMap::new(),
+                    secondary_dates: std::collections::HashMap::new(),
+                },
+            );
+            continue;
+        }
         if let Some(secondary_guid) = item
             .pointer("/sparklineSettings/secondaryGuid")
             .and_then(Value::as_str)
