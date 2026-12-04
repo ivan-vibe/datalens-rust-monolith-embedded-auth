@@ -3476,7 +3476,138 @@ fn generate_table_rows(
         .unwrap_or_default();
     colorize_rows_by_field_background(ctx, &mut rows, &rows_data, &annotations)?;
     colorize_rows_by_color_field(ctx, &mut rows, &rows_data, &annotations, &colors)?;
+    let rows = sort_pivot_groups_by_sparkline(ctx, &rows_data, rows);
     Ok(rows)
+}
+
+/// Sorts whole pivot groups (e.g. every `Источник` block with its measure rows) by the
+/// measure chosen in the sparkline settings. Measure rows keep their order inside a group;
+/// totals and rows without the measure stay at the bottom.
+fn sort_pivot_groups_by_sparkline(
+    ctx: &PivotContext<'_>,
+    rows_data: &[Value],
+    rows: Vec<Value>,
+) -> Vec<Value> {
+    let chart_has_sort = ctx
+        .shared
+        .get("sort")
+        .and_then(Value::as_array)
+        .map(|items| !items.is_empty())
+        .unwrap_or(false);
+    if chart_has_sort {
+        return rows;
+    }
+    let mut sort: Option<(String, bool)> = None;
+    if let Some(placeholders) = ctx
+        .shared
+        .pointer("/visualization/placeholders")
+        .and_then(Value::as_array)
+    {
+        'outer: for placeholder in placeholders {
+            for item in placeholder.get("items").and_then(Value::as_array).into_iter().flatten() {
+                let Some(settings) = item.get("sparklineSettings") else {
+                    continue;
+                };
+                if let Some(guid) = settings
+                    .get("sortGuid")
+                    .and_then(Value::as_str)
+                    .filter(|guid| !guid.is_empty())
+                {
+                    sort = Some((
+                        guid.to_string(),
+                        settings.get("sortDirection").and_then(Value::as_str) == Some("desc"),
+                    ));
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let Some((guid, desc)) = sort else {
+        return rows;
+    };
+    if rows.len() != rows_data.len() {
+        return rows;
+    }
+    let row_value = |row: &Value| -> Option<f64> {
+        let mut total = 0.0f64;
+        let mut found = false;
+        for cell in row.get("cells").and_then(Value::as_array).into_iter().flatten() {
+            if cell.get("fieldId").and_then(Value::as_str) != Some(guid.as_str()) {
+                continue;
+            }
+            match cell.get("value") {
+                Some(Value::Number(number)) => {
+                    if let Some(value) = number.as_f64() {
+                        total += value;
+                        found = true;
+                    }
+                }
+                Some(Value::String(text)) => {
+                    if let Ok(value) = text.trim().replace(',', ".").parse::<f64>() {
+                        total += value;
+                        found = true;
+                    }
+                }
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        if let Some(value) = item.as_f64() {
+                            total += value;
+                            found = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.then_some(total)
+    };
+    // Group rows by their dimension header key; `pivot_row_key` already ignores Measure Names.
+    let mut fixed_rows: Vec<Value> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, (f64, bool, Vec<Value>)> =
+        std::collections::HashMap::new();
+    for (row, data) in rows.into_iter().zip(rows_data.iter()) {
+        let header = data
+            .pointer("/header_with_info/cells")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if is_row_with_totals(ctx, &header) {
+            fixed_rows.push(row);
+            continue;
+        }
+        let key = pivot_row_key(ctx, &header).unwrap_or_default();
+        let value = row_value(&row);
+        let entry = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (0.0, false, Vec::new())
+        });
+        if let Some(value) = value {
+            entry.0 += value;
+            entry.1 = true;
+        }
+        entry.2.push(row);
+    }
+    let mut sortable: Vec<(f64, Vec<Value>)> = Vec::new();
+    let mut fixed: Vec<Value> = fixed_rows;
+    for key in order {
+        let (value, has_value, rows) = groups.remove(&key).unwrap_or((0.0, false, Vec::new()));
+        if has_value {
+            sortable.push((value, rows));
+        } else {
+            fixed.extend(rows);
+        }
+    }
+    sortable.sort_by(|left, right| {
+        let ordering = left.0.partial_cmp(&right.0).unwrap_or(std::cmp::Ordering::Equal);
+        if desc { ordering.reverse() } else { ordering }
+    });
+    let mut result: Vec<Value> = Vec::new();
+    for (_, rows) in sortable {
+        result.extend(rows);
+    }
+    result.extend(fixed);
+    result
 }
 
 /// Key of a pivot row: the raw dimension values in header order, joined the same way the
