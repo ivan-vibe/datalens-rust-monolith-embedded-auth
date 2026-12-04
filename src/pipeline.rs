@@ -2082,7 +2082,7 @@ fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> 
     if let Some(name) = table_field_display_title(item) {
         options.insert("name".to_string(), json!(name));
     }
-    for key in ["layerOrder", "tooltips", "wafflePoints", "layer1Kind", "layer1Color", "layer2Kind", "layer2Color", "secondaryTitle", "granularityTitle", "secondaryDateTitle", "totalMode", "limitToColumn"] {
+    for key in ["layerOrder", "showTooltips", "wafflePoints", "layer1Kind", "layer1Color", "layer2Kind", "layer2Color", "secondaryTitle", "granularityTitle", "secondaryDateTitle", "totalMode", "limitToColumn"] {
         if let Some(value) = settings.get(key) {
             options.insert(key.to_string(), value.clone());
         }
