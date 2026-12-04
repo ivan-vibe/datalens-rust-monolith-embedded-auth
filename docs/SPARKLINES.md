@@ -19,6 +19,7 @@
 | `secondaryGuid` / `secondaryDateGuid` | вторая мера и её гранулярность |
 | `limitToColumn` | показывать только период столбца (по умолчанию `true`) |
 | `showTooltips` | нативные подсказки с точками |
+| `showDelta` | показывать Δ% к предыдущей точке (по умолчанию `true`) |
 | `sortGuid` / `sortDirection` | сортировка точек внутри ячейки по выбранной мере |
 | `totalMode`, `maxPoints`, `wafflePoints` | итог в подсказке, ограничение точек, вафля |
 
