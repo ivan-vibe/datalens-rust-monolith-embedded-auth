@@ -3612,6 +3612,37 @@ fn apply_pivot_sparkline(
         }
         None => (dates.clone(), values.clone()),
     };
+    // "Сортировать по" sorts the points inside this sparkline (the chosen measure), not the
+    // table rows: categories can then read high-to-low instead of the natural order.
+    let sort_guid = series
+        .options
+        .get("sortGuid")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let sort_desc = series
+        .options
+        .get("sortDirection")
+        .and_then(Value::as_str)
+        == Some("desc");
+    let (mut dates, mut values) = (dates, values);
+    if sort_guid == Some(guid) {
+        let mut pairs: Vec<(String, Value)> =
+            dates.iter().cloned().zip(values.iter().cloned()).collect();
+        pairs.sort_by(|left, right| {
+            let to_number = |value: &Value| -> f64 {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    .unwrap_or(0.0)
+            };
+            let ordering = to_number(&left.1)
+                .partial_cmp(&to_number(&right.1))
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if sort_desc { ordering.reverse() } else { ordering }
+        });
+        dates = pairs.iter().map(|(date, _)| date.clone()).collect();
+        values = pairs.into_iter().map(|(_, value)| value).collect();
+    }
     cell.insert("type".to_string(), json!("sparkline"));
     cell.insert("value".to_string(), Value::Array(values.clone()));
     cell.insert("dates".to_string(), json!(dates));
