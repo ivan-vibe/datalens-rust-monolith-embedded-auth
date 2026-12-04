@@ -5281,6 +5281,12 @@ async fn run_table_shared(
         if seen.insert(format!("{measure_guid}\u{1f}{date_guid}")) {
             targets.push((measure_guid.to_string(), (*column).clone(), date_guid.to_string()));
         }
+        let kind = column
+            .pointer("/sparklineSettings/kind")
+            .and_then(Value::as_str)
+            .unwrap_or("bars");
+        let allow_secondary = matches!(kind, "combo" | "stacked");
+        if allow_secondary {
         if let Some(secondary_guid) = secondary_guid {
             if secondary_guid != measure_guid && seen.insert(format!("{secondary_guid}\u{1f}{secondary_date}")) {
                 let local_measure = crate::pipeline::chart_measure_item(&expanded, secondary_guid);
@@ -5309,6 +5315,7 @@ async fn run_table_shared(
                     }
                 }
             }
+        }
         }
     }
     let revision_ref = &revision;
