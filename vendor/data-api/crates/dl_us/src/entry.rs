@@ -108,12 +108,36 @@ pub struct UsConnectionData {
     /// seconds and `None` means "no per-connection override" (the data-api fallback applies).
     /// The Python reference reads the same field as
     /// `ConnectionBase.cache_ttl_sec_override` (`us_connection_base.py`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_i64")]
     pub cache_ttl_sec: Option<i64>,
 }
 
 
 /// Accepts `8123`, `"8123"` and `null` for a port.
+/// Accepts `15`, `"15"`, `""` and `null` for the connection cache TTL: the UI stores the
+/// value typed in the form, so older connections keep it as a string.
+fn deserialize_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Ttl {
+        Number(i64),
+        Text(String),
+    }
+    match Option::<Ttl>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Ttl::Number(ttl)) => Ok(Some(ttl)),
+        Some(Ttl::Text(text)) if text.trim().is_empty() => Ok(None),
+        Some(Ttl::Text(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom(format!("invalid cache_ttl_sec {text:?}"))),
+    }
+}
+
 fn deserialize_opt_u16<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
