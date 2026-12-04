@@ -2158,7 +2158,7 @@ async fn build_pivot_sparklines(
         else {
             continue;
         };
-        let rows: std::collections::HashMap<String, (Vec<String>, Vec<Value>)> = rows
+        let mut rows: std::collections::HashMap<String, (Vec<String>, Vec<Value>)> = rows
             .into_iter()
             .map(|(key, points)| {
                 let dates: Vec<String> = points.iter().map(|(date, _)| date.clone()).collect();
@@ -2166,6 +2166,60 @@ async fn build_pivot_sparklines(
                 (key, (dates, values))
             })
             .collect();
+        // "Сортировать по" may point to another measure: order this series' points by that
+        // measure's value for the same categories/periods.
+        if let Some(sort_guid) = item
+            .pointer("/sparklineSettings/sortGuid")
+            .and_then(Value::as_str)
+            .filter(|guid| !guid.is_empty() && *guid != item.get("guid").and_then(Value::as_str).unwrap_or(""))
+        {
+            let sort_field = dataset_fields.as_array().and_then(|fields| {
+                fields.iter().find(|field| {
+                    field.get("id").or_else(|| field.get("guid")).and_then(Value::as_str) == Some(sort_guid)
+                })
+            });
+            let sort_measure = sort_field.map(|field| {
+                json!({
+                    "guid": sort_guid,
+                    "title": field.get("title").cloned().unwrap_or(Value::Null),
+                    "type": "MEASURE",
+                    "data_type": field.get("data_type").cloned().unwrap_or_else(|| json!("float")),
+                    "aggregation": field.get("aggregation").cloned().unwrap_or_else(|| json!("sum")),
+                })
+            }).or_else(|| crate::pipeline::chart_measure_item(shared, sort_guid));
+            if let Some(measure) = sort_measure {
+                if let Some((_dims, sort_rows)) = table_unfold_sparkline_series(
+                    state, scope, dataset, revision, dataset_fields, params, shared,
+                    &dim_items, date_guid, &measure,
+                ).await {
+                    let desc = item.pointer("/sparklineSettings/sortDirection").and_then(Value::as_str) == Some("desc");
+                    let mut sorted_rows = rows;
+                    for (key, (dates, values)) in sorted_rows.iter_mut() {
+                        let by_date: std::collections::HashMap<&str, f64> = sort_rows
+                            .get(key)
+                            .map(|points| {
+                                points
+                                    .iter()
+                                    .filter_map(|(date, value)| {
+                                        value.as_f64().map(|value| (date.as_str(), value))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut pairs: Vec<(String, Value)> = dates.iter().cloned().zip(values.iter().cloned()).collect();
+                        pairs.sort_by(|left, right| {
+                            let lv = by_date.get(left.0.as_str()).copied().unwrap_or(0.0);
+                            let rv = by_date.get(right.0.as_str()).copied().unwrap_or(0.0);
+                            let ordering = lv.partial_cmp(&rv).unwrap_or(std::cmp::Ordering::Equal);
+                            if desc { ordering.reverse() } else { ordering }
+                        });
+                        *dates = pairs.iter().map(|(date, _)| date.clone()).collect();
+                        *values = pairs.into_iter().map(|(_, value)| value).collect();
+                    }
+                    rows = sorted_rows;
+                }
+            }
+        }
         let mut options = table_sparkline_view_options(&item);
         if let Some(name) = table_field_display_title(&item) {
             options.insert("name".to_string(), json!(name));
