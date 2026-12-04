@@ -3260,6 +3260,7 @@ fn generate_table_rows(
                 .collect()
         })
         .unwrap_or_default();
+    let column_ranges = sparkline_column_ranges(&column_keys);
     let values_by_field = pivot_values_by_field(ctx, &rows_data);
     let bars = pivot_bars_by_field(&ctx.field_dict, &values_by_field);
 
@@ -3451,7 +3452,15 @@ fn generate_table_rows(
             if !is_totals_row {
                 if let Some(sparklines) = sparklines {
                     let column_key = column_keys.get(value_index).cloned().unwrap_or_default();
-                    apply_pivot_sparkline(ctx, sparklines, &header, &column_key, &mut cell);
+                    let column_range = column_ranges.get(value_index).copied().flatten();
+                    apply_pivot_sparkline(
+                        ctx,
+                        sparklines,
+                        &header,
+                        &column_key,
+                        column_range,
+                        &mut cell,
+                    );
                 }
             }
             cells.push(Value::Object(cell));
@@ -3494,6 +3503,44 @@ fn pivot_row_key(ctx: &PivotContext<'_>, header: &[Value]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\u{1f}"))
 }
 
+/// Parses `2026-01-01T00:00:00.000Z`, `2026-01-01` and `01.01.2026`.
+fn sparkline_date(text: &str) -> Option<chrono::NaiveDate> {
+    let value = text.trim();
+    let date = value.split('T').next().unwrap_or(value);
+    if let Ok(parsed) = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        return Some(parsed);
+    }
+    chrono::NaiveDate::parse_from_str(date, "%d.%m.%Y").ok()
+}
+
+/// Period of each pivot column: `[this column's date, next column's date)`. Columns keep the
+/// period start (e.g. `2026-01-01`), so a sparkline can show only its own column instead of
+/// the whole timeline.
+fn sparkline_column_ranges(column_keys: &[String]) -> Vec<Option<(chrono::NaiveDate, chrono::NaiveDate)>> {
+    let dates: Vec<Option<chrono::NaiveDate>> = column_keys
+        .iter()
+        .map(|key| key.split('\u{1f}').find_map(sparkline_date))
+        .collect();
+    let mut ranges = Vec::with_capacity(dates.len());
+    for index in 0..dates.len() {
+        let Some(start) = dates[index] else {
+            ranges.push(None);
+            continue;
+        };
+        let end = dates
+            .get(index + 1)
+            .and_then(|value| *value)
+            .or_else(|| {
+                let previous = index.checked_sub(1).and_then(|previous| dates[previous])?;
+                let step = start - previous;
+                start.checked_add_signed(step)
+            })
+            .or_else(|| start.checked_add_days(chrono::Days::new(31)));
+        ranges.push(end.map(|end| (start, end)));
+    }
+    ranges
+}
+
 /// Replaces a numeric pivot cell with the sparkline of its row, when the measure has
 /// `sparklineSettings` and the series for this row exists. Totals keep their number.
 fn apply_pivot_sparkline(
@@ -3501,6 +3548,7 @@ fn apply_pivot_sparkline(
     sparklines: &PivotSparklines,
     header: &[Value],
     column_key: &str,
+    column_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
     cell: &mut Map<String, Value>,
 ) {
     let Some(guid) = cell.get("fieldId").and_then(Value::as_str) else {
@@ -3523,6 +3571,31 @@ fn apply_pivot_sparkline(
         .or_else(|| series.rows.get(&row_key))
     else {
         return;
+    };
+    // Default: show the pivot column's own period. Turning the option off keeps the old
+    // behaviour (the whole timeline by the chosen granularity).
+    let limit_to_column = series
+        .options
+        .get("limitToColumn")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let (dates, values) = match column_range.filter(|_| limit_to_column) {
+        Some((start, end)) => {
+            let mut kept_dates = Vec::new();
+            let mut kept_values = Vec::new();
+            for (date, value) in dates.iter().zip(values.iter()) {
+                if sparkline_date(date).is_some_and(|day| day >= start && day < end) {
+                    kept_dates.push(date.clone());
+                    kept_values.push(value.clone());
+                }
+            }
+            if kept_dates.is_empty() {
+                (dates.clone(), values.clone())
+            } else {
+                (kept_dates, kept_values)
+            }
+        }
+        None => (dates.clone(), values.clone()),
     };
     cell.insert("type".to_string(), json!("sparkline"));
     cell.insert("value".to_string(), Value::Array(values.clone()));
