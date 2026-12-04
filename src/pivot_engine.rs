@@ -3476,7 +3476,12 @@ fn pivot_row_key(ctx: &PivotContext<'_>, header: &[Value]) -> Option<String> {
     let mut parts: Vec<String> = Vec::with_capacity(header.len());
     for item in header {
         if item.is_array() {
-            let (value, _, _) = cell_identity(ctx, item)?;
+            let (value, field, _) = cell_identity(ctx, item)?;
+            // `Measure Names` is a pseudo dimension: the sparkline series are grouped by the
+            // real dimensions only, so it must not take part in the row key.
+            if field.get("item_type").and_then(Value::as_str) == Some("measure_name") {
+                continue;
+            }
             parts.push(match &value {
                 Value::String(text) => text.clone(),
                 Value::Null => String::new(),
