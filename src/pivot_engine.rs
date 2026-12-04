@@ -3579,7 +3579,8 @@ fn apply_pivot_sparkline(
         .get("limitToColumn")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let (dates, values) = match column_range.filter(|_| limit_to_column) {
+    let limited = column_range.filter(|_| limit_to_column);
+    let (dates, values) = match limited {
         Some((start, end)) => {
             let mut kept_dates = Vec::new();
             let mut kept_values = Vec::new();
@@ -3590,10 +3591,12 @@ fn apply_pivot_sparkline(
                 }
             }
             if kept_dates.is_empty() {
-                (dates.clone(), values.clone())
-            } else {
-                (kept_dates, kept_values)
+                // The column period has no points (e.g. a future month): keep the number
+                // instead of falling back to the whole timeline, which looked like a full
+                // year compressed into one cell.
+                return;
             }
+            (kept_dates, kept_values)
         }
         None => (dates.clone(), values.clone()),
     };
