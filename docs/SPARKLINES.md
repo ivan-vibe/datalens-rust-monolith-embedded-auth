@@ -12,7 +12,7 @@
 | поле | смысл |
 |---|---|
 | `enabled` | включён ли спарклайн (по умолчанию выключен у новых мер) |
-| `kind` | `bars`, `line`, `area`, `step`, `dots`, `combo`, `stacked`, `heat`, `bullet`, `deviation`, `lollipop`, `waffle` |
+| `kind` | `bars`, `line`, `area`, `step`, `dots`, `combo`, `stacked`, `heat`, `bullet`, `deviation`, `compare`, `lollipop`, `waffle` |
 | `dateGuid` / `granularityTitle` | измерение развёртки (дата или категория) |
 | `colors`, `height` | палитра и высота |
 | `layer1Kind/layer2Kind`, `layer1Color/layer2Color`, `layerOrder` | слои combo/stacked |
@@ -22,6 +22,8 @@
 | `showDelta` | показывать Δ% к предыдущей точке (по умолчанию `true`) |
 | `sortGuid` / `sortDirection` | сортировка точек внутри ячейки по выбранной мере |
 | `totalMode`, `maxPoints`, `wafflePoints` | итог в подсказке, ограничение точек, вафля |
+
+`compare` — пара столбиков на гранулу: серый — прошлый период, цветной — текущий (зелёный, если вырос, красный, если упал). Вафля зажигает кубик для каждой гранулы, где есть ненулевые данные.
 
 ## Поведение движка
 
