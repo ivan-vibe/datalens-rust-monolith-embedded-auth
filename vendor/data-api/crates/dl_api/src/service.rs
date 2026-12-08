@@ -288,8 +288,8 @@ impl QueryMemo {
 //        off for that connection, `None` -> fallback;
 //     2. master env `DL_QUERY_CACHE_TTL_SECS`: unset -> per-connection, `0` -> off globally,
 //        `N` -> force N seconds for every connection (measurement switch);
-//     3. fallback env `DL_CONNECTION_CACHE_TTL_SECS`: default 60 s, `0` = no fallback (a UI
-//        TTL still applies);
+//     3. fallback env `DL_QUERY_CACHE_DEFAULT_TTL_SECS`: `N>0` — default TTL for connections
+//        without their own `cache_ttl_sec`; unset or `0` — no fallback (a UI TTL still applies);
 // * `refresh_ttl_on_read = false` (Python's direct-TTL semantics): a hit does not extend the
 //   entry's lifetime, so a data change is visible within the original TTL at the latest;
 // * bounded LRU: `DL_QUERY_CACHE_CAPACITY` entries (default 256), least recently used evicted
@@ -331,7 +331,13 @@ impl QueryCacheSettings {
             .and_then(|value| value.parse::<u64>().ok())
             == Some(0);
         let ttl_override = if master_off { Some(None) } else { None };
-        let default_ttl: Option<Duration> = None;
+        // Server-side default for connections that have no per-connection TTL. `0`/unset means
+        // "no fallback", so the connection stays uncached (the previous behaviour).
+        let default_ttl: Option<Duration> = std::env::var("DL_QUERY_CACHE_DEFAULT_TTL_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
         let capacity = std::env::var("DL_QUERY_CACHE_CAPACITY")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
