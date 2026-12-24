@@ -137,7 +137,7 @@ pub struct SortMeta<'a> {
     pub role: &'a str,
     pub current: Option<&'a str>,
     pub next: Option<&'static str>,
-    pub path: Vec<&'a Value>,
+    pub path: Vec<Cow<'a, Value>>,
     pub measure_guid: &'a str,
     pub field_order: Vec<Cow<'a, str>>,
 }
@@ -596,7 +596,7 @@ mod tests {
             role: "data",
             current: Some("desc"),
             next: Some("asc"),
-            path: vec![&january],
+            path: vec![Cow::Borrowed(&january)],
             measure_guid: "",
             field_order: vec![Cow::Borrowed("month")],
         };
@@ -608,7 +608,7 @@ mod tests {
             role: "data",
             current: Some("asc"),
             next: None,
-            path: vec![&january],
+            path: vec![Cow::Borrowed(&january)],
             measure_guid: "m1",
             field_order: vec![Cow::Borrowed("measure_name")],
         };

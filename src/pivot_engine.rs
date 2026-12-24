@@ -1326,9 +1326,6 @@ pub fn supports(shared: &Value) -> Result<(), String> {
             if is_pseudo_field(item) && !is_measure_name(item) && !is_measure_value(item) {
                 return Err("pseudo fields in pivot placeholders are not ported".to_string());
             }
-            if is_tree_data_type(field_data_type(item)) {
-                return Err("tree fields in pivot placeholders are not ported".to_string());
-            }
         }
     }
     let measures = placeholders
@@ -1345,21 +1342,6 @@ pub fn supports(shared: &Value) -> Result<(), String> {
         match extra.get("limit") {
             Some(limit) if number_value(limit).is_some() => {}
             _ => return Err("pivot pagination without a numeric limit is not ported".to_string()),
-        }
-    }
-    if visualization
-        .pointer("/id")
-        .and_then(Value::as_str)
-        == Some("pivotTable")
-    {
-        for placeholder in placeholders {
-            if let Some(items) = placeholder.get("items").and_then(Value::as_array) {
-                for item in items {
-                    if field_data_type(item) == "markup" {
-                        return Err("markup pivot fields are not ported".to_string());
-                    }
-                }
-            }
         }
     }
     Ok(())
@@ -4804,9 +4786,25 @@ fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklin
     if shared_has_hierarchy(shared) {
         return false;
     }
-    for item in all_placeholder_items(shared) {
-        if is_measure_value(item) {
-            return false;
+    // `Measure Values` is sent as `ref: {type: "measure_name"}` by the rows branch of
+    // `build_request` only; in any other placeholder it is not a shape the pivot builder
+    // understands, so keep those charts on the fallback.
+    if let Some(placeholders) = shared
+        .pointer("/visualization/placeholders")
+        .and_then(Value::as_array)
+    {
+        for placeholder in placeholders {
+            let id = placeholder.get("id").and_then(Value::as_str).unwrap_or("");
+            for item in placeholder
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if is_measure_value(item) && id != "rows" {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -5001,8 +4999,11 @@ fn simple_view_eligible_typed(
                         return false;
                     };
                     if field.item_type == "measure_name" {
-                        // The backend's patched Measure Names column.
-                        if role != dl_api::dto::PivotRole::Column {
+                        // The backend's patched Measure Names column/row.
+                        if !matches!(
+                            role,
+                            dl_api::dto::PivotRole::Column | dl_api::dto::PivotRole::Row
+                        ) {
                             return false;
                         }
                         continue;
@@ -5011,11 +5012,6 @@ fn simple_view_eligible_typed(
                         return false;
                     }
                     if field.role_spec.role == dl_query::Role::Total {
-                        return false;
-                    }
-                    // A markup cell makes the builder return `None`; tree data is not
-                    // modeled and stays a gate rejection.
-                    if is_tree_data_type(crate::typed_data::data_type_str(field.data_type)) {
                         return false;
                     }
                 }
@@ -5088,7 +5084,7 @@ fn is_sort_by_role_allowed_typed(
 /// instead of JSON strings) in the `SortMeta` shape the view serializes.
 fn typed_sort_meta<'a>(
     info: &dl_api::dto::PivotHeaderInfo,
-    path: Vec<&'a Value>,
+    path: Vec<Cow<'a, Value>>,
     measure_guid: &'a str,
     field_order: Vec<Cow<'a, str>>,
 ) -> SortMeta<'a> {
@@ -5485,9 +5481,11 @@ fn typed_build_head_level<'a>(
             let mut field_order = Vec::with_capacity(sort.field_order.len() + 1);
             field_order.extend_from_slice(&sort.field_order);
             field_order.push(field_order_item.clone());
-            let mut sort_path: Vec<&'a Value> = Vec::with_capacity(path_prefix.len() + 1);
-            sort_path.extend_from_slice(path_prefix);
-            sort_path.push(value);
+            let mut sort_path: Vec<Cow<'a, Value>> = path_prefix
+                .iter()
+                .map(|value| Cow::Borrowed(*value))
+                .collect();
+            sort_path.push(Cow::Borrowed(value));
             result.custom = Some(typed_sort_meta(
                 head_item.column_sort_meta,
                 sort_path,
@@ -6235,7 +6233,8 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             let values = &row_data.values;
             let is_totals_row = is_totals_enabled && typed_is_row_with_totals(ctx, header);
             let mut cells: Vec<RowCell<'a>> = Vec::with_capacity(header.len() + values.len());
-            let mut header_parents: Vec<&'a Value> = Vec::with_capacity(header.len());
+            let mut header_parents: Vec<Cow<'a, Value>> = Vec::with_capacity(header.len());
+            let mut is_header_contains_markup = false;
             let mut measure_guid: &'a str = "";
             let mut field_order: Vec<Cow<'a, str>> = Vec::with_capacity(header.len());
             let sparkline_row_key = sparklines.and_then(|_| typed_pivot_row_key(ctx, header));
@@ -6263,19 +6262,9 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     }));
                 }
                 let raw_value = &first_cell.0;
-                if is_markup_item(raw_value)
-                    || dataset_field
-                        .map(|field| field.data_type == "markup")
-                        .unwrap_or(false)
-                {
-                    return Ok(None);
-                }
-                if legend_entry
+                let is_measure_name_header = legend_entry
                     .map(|entry| entry.item.id.as_str())
-                    == Some(MEASURE_NAME_PSEUDO_ID)
-                {
-                    return Ok(None);
-                }
+                    == Some(MEASURE_NAME_PSEUDO_ID);
 
                 let is_total_header = is_totals_row && raw_value.as_str() == Some("");
                 let id = simple_view_cell_id(dataset_field.and_then(|field| field.id()), cell_id);
@@ -6285,10 +6274,22 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 let mut cell_type = None;
                 let mut field_id_out = None;
                 let mut formatted = None;
-                let metadata_field = legend_entry
+                if is_measure_name_header {
+                    // The backend's Measure Names row/column: the label is the measure
+                    // field's `fakeTitle` (or the cell value), with no number/date
+                    // formatting (getRowHeaderCellMetadata's isMeasureName branch).
+                    if let Some(field) = dataset_field {
+                        let fake_title = field.fake_title.unwrap_or("");
+                        value = CellValue::Str(Cow::Owned(if fake_title.is_empty() {
+                            js_string(raw_value)
+                        } else {
+                            fake_title.to_string()
+                        }));
+                    }
+                } else if let Some(field) = legend_entry
                     .and_then(|entry| entry.field)
-                    .map(|index| ctx.field_at(index));
-                if let Some(field) = metadata_field {
+                    .map(|index| ctx.field_at(index))
+                {
                     if field.is_number() {
                         cell_type = Some("number");
                         field_id_out = field.id();
@@ -6306,9 +6307,14 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     }
                 }
 
+                if is_markup_item(raw_value) {
+                    is_header_contains_markup = true;
+                }
                 let is_last_header = header_index == header.len() - 1;
-                let is_sorting_allowed =
-                    is_sort_by_row_allowed && dataset_field.is_some() && is_last_header;
+                let is_sorting_allowed = is_sort_by_row_allowed
+                    && dataset_field.is_some()
+                    && is_last_header
+                    && !is_header_contains_markup;
                 let mut css = if is_total_header {
                     CellCss::Totals
                 } else {
@@ -6325,8 +6331,8 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         sort = Some(HeaderSort::NullMessage);
                     } else {
                         let mut path = Vec::with_capacity(header_parents.len() + 1);
-                        path.extend_from_slice(&header_parents);
-                        path.push(raw_value);
+                        path.extend(header_parents.iter().cloned());
+                        path.push(Cow::Borrowed(raw_value));
                         let meta = typed_sort_meta(
                             header_info,
                             path,
@@ -6343,7 +6349,16 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         });
                     }
                 }
-                header_parents.push(raw_value);
+                // getCellValueForHeader: markup fields/items feed the sort path as text.
+                header_parents.push(if dataset_field
+                    .map(|field| field.data_type == "markup")
+                    .unwrap_or(false)
+                    || is_markup_item(raw_value)
+                {
+                    Cow::Owned(Value::String(js_string(raw_value)))
+                } else {
+                    Cow::Borrowed(raw_value)
+                });
                 cells.push(RowCell::Header(HeaderCell {
                     id,
                     value,
@@ -6394,9 +6409,8 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         .or_else(|| ctx.field_dict_get(pivot_field.id.as_str()));
                     if let Some(field) = field {
                         if field.data_type == "markup" {
-                            return Ok(None);
-                        }
-                        if field.is_number() {
+                            cell_type = Some("markup");
+                        } else if field.is_number() {
                             cell_type = Some("number");
                             let bars_for_field = field
                                 .id()
@@ -8627,6 +8641,166 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
     }
 
+    /// Shared config with `Measure Names` on the rows: Region + Measure Names, two
+    /// measures. `build_request` sends the pseudo field as `ref: {type: "measure_name"}`.
+    fn measure_names_rows_shared() -> Value {
+        json!({
+            "visualization": {
+                "id": "pivotTable",
+                "placeholders": [
+                    {"id": "pivot-table-columns", "items": []},
+                    {"id": "rows", "items": [
+                        {"guid": "f_region", "title": "Region", "type": "DIMENSION", "data_type": "string"},
+                        {"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}
+                    ]},
+                    {"id": "measures", "items": [
+                        {"guid": "f_sales", "title": "Sales", "type": "MEASURE", "data_type": "integer"},
+                        {"guid": "f_calc", "title": "Calc", "type": "MEASURE", "data_type": "float"}
+                    ]}
+                ]
+            },
+            "datasetsIds": ["ds"],
+            "colors": [],
+            "extraSettings": {},
+            "datasetsPartialFields": [[]]
+        })
+    }
+
+    /// The real data-api answer for a `Measure Names` row axis: the row header cells are
+    /// `measure_name` legend items (field resolved by the measure title) — the typed row
+    /// builder must reproduce the legacy metadata and sort path.
+    #[test]
+    fn measure_names_in_rows_typed_fast_path_matches_legacy() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let shared = measure_names_rows_shared();
+        let request_value = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let request: PivotRequest =
+            serde_json::from_value(request_value).expect("pivot request json");
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into()), Some("84".into())],
+                vec![Some("Asia".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let row_legends: Vec<i64> = typed
+            .pivot_data
+            .rows
+            .first()
+            .expect("rows")
+            .header_with_info
+            .cells
+            .iter()
+            .filter_map(|cell| cell.as_ref().and_then(|cells| cells.first()).map(|first| first.1))
+            .collect();
+        assert!(
+            row_legends.iter().any(|legend| typed.fields.iter().any(|field| {
+                field.legend_item_id == *legend && field.item_type == "measure_name"
+            })),
+            "expected a measure_name legend in the rows: {:?}",
+            typed.fields
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("Measure Names rows must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// The chart config of `Measure Values` (the pseudo field) in the rows placeholder,
+    /// next to a region dimension and two measures.
+    fn measure_values_rows_shared() -> Value {
+        json!({
+            "visualization": {
+                "id": "pivotTable",
+                "placeholders": [
+                    {"id": "pivot-table-columns", "items": []},
+                    {"id": "rows", "items": [
+                        {"guid": "f_region", "title": "Region", "type": "DIMENSION", "data_type": "string"},
+                        {"type": "PSEUDO", "title": "Measure Values", "data_type": "string"}
+                    ]},
+                    {"id": "measures", "items": [
+                        {"guid": "f_sales", "title": "Sales", "type": "MEASURE", "data_type": "integer"},
+                        {"guid": "f_calc", "title": "Calc", "type": "MEASURE", "data_type": "float"}
+                    ]}
+                ]
+            },
+            "datasetsIds": ["ds"],
+            "colors": [],
+            "extraSettings": {},
+            "datasetsPartialFields": [[]]
+        })
+    }
+
+    /// `Measure Values` in the rows placeholder: `build_request` sends it exactly like
+    /// `Measure Names` and the typed row builder must match the legacy answer.
+    #[test]
+    fn measure_values_placeholder_typed_fast_path_matches_legacy() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let shared = measure_values_rows_shared();
+        let request_value = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let request: PivotRequest =
+            serde_json::from_value(request_value).expect("pivot request json");
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into()), Some("84".into())],
+                vec![Some("Asia".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("Measure Values rows must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// `Measure Values` outside the rows placeholder is not a shape the request builder
+    /// understands (`build_request` would send an empty field id): the gate keeps it on
+    /// the fallback.
+    #[test]
+    fn measure_values_outside_rows_stay_on_the_fallback() {
+        use dl_api::testing::demo_dataset;
+
+        let mut shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        shared["visualization"]["placeholders"][0]["items"] = json!([
+            {"type": "PSEUDO", "title": "Measure Values", "data_type": "string"}
+        ]);
+        let request = simple_pivot_request(&["f_sales"]);
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![vec![Some("Europe".into()), Some("42".into())]],
+        );
+        assert!(build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .is_none());
+    }
+
     /// Totals: grand-total footer, total flags/styles, relabelled total headers, total
     /// columns and nested Measure Names heads — the complete `totals_*` fixture (both
     /// chart languages) must parse as a typed response and match `build_data`.
@@ -8807,10 +8981,10 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
     }
 
-    /// A used markup field is refused by the builder (the gate no longer duplicates that
-    /// check): `build_data_view_typed` answers `None` and the legacy builder handles it.
+    /// A used markup field now takes the typed fast path: the measure cells get
+    /// `type: "markup"` and keep the raw value, exactly like `build_data`.
     #[test]
-    fn builder_rejects_used_markup_fields() {
+    fn used_markup_fields_typed_fast_path_matches_legacy() {
         use dl_api::testing::demo_dataset;
 
         let request = simple_pivot_request(&["f_sales"]);
@@ -8828,12 +9002,49 @@ mod pivot_forms_tests {
             }
         }
         let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
-        assert!(build_data_view_typed(&shared, &typed, None, "ru")
-            .unwrap()
-            .is_none());
         let value_body = serde_json::to_value(&typed).expect("value body");
         let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
         assert_eq!(legacy["rows"][0]["cells"][1]["type"], json!("markup"));
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("used markup fields must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// A markup item in a row header (a markup dimension field): the header cell keeps the
+    /// markup object as its value, the sort path gets its JSON string (and inline sorting
+    /// is disabled), and a markup value cell gets `type: "markup"` — legacy parity.
+    #[test]
+    fn markup_header_and_value_cells_typed_fast_path_matches_legacy() {
+        let shared = settings_shared(measure_with(None, None));
+        let mut fields = settings_fields();
+        fields[0]["data_type"] = json!("markup");
+        fields[1]["data_type"] = json!("markup");
+        let header_markup = json!({"type": "text", "content": "bold header"});
+        let value_markup = json!({"type": "text", "content": "bold value"});
+        let response = settings_response(
+            json!([{
+                "header_with_info": {
+                    "cells": [[[header_markup.clone(), 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}
+                },
+                "values": [[[value_markup.clone(), 1, 1]]]
+            }]),
+            fields,
+            settings_structure(None),
+        );
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        assert_eq!(legacy["rows"][0]["cells"][0]["value"], header_markup);
+        assert_eq!(legacy["rows"][0]["cells"][1]["value"], value_markup);
+        assert_eq!(legacy["rows"][0]["cells"][1]["type"], json!("markup"));
+        assert!(legacy["rows"][0]["cells"][0].get("onClick").is_none());
+        let typed_response = typed_fixture(&response);
+        let data = build_data_view_typed(&shared, &typed_response, None, "ru")
+            .unwrap()
+            .expect("markup header must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
     /// The typed input of a real data-api answer builds the same view as the legacy
