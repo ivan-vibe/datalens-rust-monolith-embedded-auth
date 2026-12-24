@@ -6319,7 +6319,7 @@ fn gravity_classic_fallback(
     let classic_id = classic_gravity_id(visualization_id).unwrap_or("column");
     let converted = classic_gravity_shared(shared, visualization_id, classic_id);
     match crate::graph_engine::prepare(&converted, params, datasets) {
-        Ok(prepared) => match crate::graph_engine::finish(&prepared, fetched, default_palette_id) {
+        Ok(mut prepared) => match crate::graph_engine::finish(&mut prepared, fetched, default_palette_id) {
             Ok(finished) => finished,
             Err(message) => {
                 tracing::warn!(%message, visualization = visualization_id, "classic conversion finish failed; minimal Highcharts");
@@ -6443,7 +6443,7 @@ async fn run_rust_graph(
     }
     record_stage("graph.fields", fields_started.elapsed().as_secs_f64() * 1000.0);
     let mut prepare_used_classic = false;
-    let prepared = if visualization_id == "funnel" {
+    let mut prepared = if visualization_id == "funnel" {
         // A funnel is a gravity chart with its own series shape, not a `treemap`: the
         // treemap builder rejects it and the classic conversion turned it into a column.
         crate::graph_engine::prepare(shared, params, &datasets)
@@ -6584,7 +6584,7 @@ async fn run_rust_graph(
     let finish_started = std::time::Instant::now();
     let mut used_classic = prepare_used_classic;
     let mut finished: crate::graph_engine::GraphFinished = if prepare_used_classic {
-        match crate::graph_engine::finish(&prepared, &fetched, &state.default_color_palette) {
+        match crate::graph_engine::finish(&mut prepared, &fetched, &state.default_color_palette) {
             Ok(finished) => finished,
             Err(message) => {
                 tracing::warn!(%message, visualization = visualization_id, "classic gravity finish failed; minimal Highcharts");
@@ -6593,7 +6593,7 @@ async fn run_rust_graph(
         }
     } else {
         match visualization_id {
-            "bar" | "bar100p" => match crate::gravity_bar::finish(&prepared, &fetched, &state.default_color_palette) {
+            "bar" | "bar100p" => match crate::gravity_bar::finish(&mut prepared, &fetched, &state.default_color_palette) {
                 Ok(finished) => crate::graph_engine::GraphFinished {
                     data: crate::graph_engine::GraphData::Value(finished.data),
                     config: finished.config,
@@ -6606,7 +6606,7 @@ async fn run_rust_graph(
                     gravity_classic_fallback(shared, params, &datasets, &fetched, visualization_id, &state.default_color_palette)
                 }
             },
-            "scatter" => match crate::gravity_scatter::finish(&prepared, &fetched, &state.default_color_palette) {
+            "scatter" => match crate::gravity_scatter::finish(&mut prepared, &fetched, &state.default_color_palette) {
                 Ok(finished) => finished,
                 Err(message) => {
                     tracing::warn!(%message, "gravity scatter fallback");
@@ -6616,7 +6616,7 @@ async fn run_rust_graph(
             },
             "funnel" => funnel_finished(&prepared, &fetched)
                 .map_err(|message| (StatusCode::NOT_IMPLEMENTED, message))?,
-            "treemap" => match crate::gravity_tree::finish(&prepared, &fetched, &state.default_color_palette) {
+            "treemap" => match crate::gravity_tree::finish(&mut prepared, &fetched, &state.default_color_palette) {
                 Ok(finished) => finished,
                 Err(message) => {
                     tracing::warn!(%message, "gravity tree fallback");
@@ -6624,7 +6624,7 @@ async fn run_rust_graph(
                     gravity_classic_fallback(shared, params, &datasets, &fetched, visualization_id, &state.default_color_palette)
                 }
             },
-            "donut" | "pie" => match crate::gravity_donut::finish(&prepared, &fetched, &state.default_color_palette) {
+            "donut" | "pie" => match crate::gravity_donut::finish(&mut prepared, &fetched, &state.default_color_palette) {
                 Ok(finished) => finished,
                 Err(message) => {
                     tracing::warn!(%message, "gravity donut fallback");
@@ -6633,12 +6633,12 @@ async fn run_rust_graph(
                 }
             },
             "area" if crate::d3_area::handles(shared) => {
-                match crate::d3_area::finish(&prepared, &fetched, &state.default_color_palette) {
+                match crate::d3_area::finish(&mut prepared, &mut fetched, &state.default_color_palette) {
                     Ok(finished) => finished,
                     Err(message) => return Err((StatusCode::NOT_IMPLEMENTED, message)),
                 }
             }
-            _ => match crate::graph_engine::finish(&prepared, &fetched, &state.default_color_palette) {
+            _ => match crate::graph_engine::finish(&mut prepared, &fetched, &state.default_color_palette) {
                 Ok(finished) => finished,
                 Err(message) => return Err((StatusCode::NOT_IMPLEMENTED, message)),
             },

@@ -379,26 +379,14 @@ fn response_index_by_guid(response: &Value) -> HashMap<String, usize> {
     index_by_guid
 }
 
-fn clone_with_body(response: &GraphFetched, body: Value) -> GraphFetched {
-    GraphFetched {
-        key: response.key.clone(),
-        dataset: response.dataset.clone(),
-        status: response.status,
-        latency: response.latency,
-        size: response.size,
-        body,
-        data_export: response.data_export.clone(),
-    }
-}
-
 /// `getSortedLineKeys` sorts the colour line keys with `collator.compare` when no explicit sort is
 /// configured. `graph_engine::build_data` keeps the first-appearance order (the data-api order), so
 /// mirror the wizard by feeding rows ordered by the colour value; every point is keyed by category,
 /// so this only changes the graph/colour order.
 fn sort_fetched_by_color(
     config: &Value,
-    fetched: &[GraphFetched],
-) -> Result<Vec<GraphFetched>, String> {
+    fetched: &mut [GraphFetched],
+) -> Result<(), String> {
     if !array(config, "sort").is_empty() {
         return Err("d3 area: explicit sort is not ported".to_string());
     }
@@ -415,20 +403,16 @@ fn sort_fetched_by_color(
         .iter()
         .find(|field| is_dimension_field(field))
     else {
-        return Ok(fetched
-            .iter()
-            .map(|response| clone_with_body(response, response.body.clone()))
-            .collect());
+        return Ok(());
     };
     let color_guid = s(color_field, "guid").to_string();
-    let mut sorted = Vec::with_capacity(fetched.len());
-    for response in fetched {
-        let mut body = response.body.clone();
-        let index_by_guid = response_index_by_guid(&body);
+    for response in fetched.iter_mut() {
+        let index_by_guid = response_index_by_guid(&response.body);
         let Some(color_index) = index_by_guid.get(&color_guid).copied() else {
             return Err("d3 area: colour field is not in the response".to_string());
         };
-        let Some(rows) = body
+        let Some(rows) = response
+            .body
             .pointer_mut("/result_data/0/rows")
             .and_then(Value::as_array_mut)
         else {
@@ -444,27 +428,89 @@ fn sort_fetched_by_color(
             };
             collator_compare(&value_at(left), &value_at(right))
         });
-        sorted.push(clone_with_body(response, body));
     }
-    Ok(sorted)
+    Ok(())
 }
 
 /// Finish the response: delegate to `graph_engine`, then add the `drillDown` config override.
+/// The colour ordering is applied to the fetched rows in place (the caller does not read the
+/// row order after `finish`), so the body is never deep-cloned.
 pub fn finish(
-    prepared: &GraphPrepared,
-    fetched: &[GraphFetched],
+    prepared: &mut GraphPrepared,
+    fetched: &mut [GraphFetched],
     default_palette_id: &str,
 ) -> Result<GraphFinished, String> {
     let drill_down = prepared
         .config
         .pointer("/sharedData/drillDownData")
         .and_then(drill_down_override);
-    let sorted = sort_fetched_by_color(&prepared.config, fetched)?;
-    let mut finished = graph_engine::finish(prepared, &sorted, default_palette_id)?;
+    sort_fetched_by_color(&prepared.config, fetched)?;
+    let mut finished = graph_engine::finish(prepared, fetched, default_palette_id)?;
     if let Some(drill_down) = drill_down {
         if let Some(object) = finished.config.as_object_mut() {
             object.insert("drillDown".to_string(), drill_down);
         }
     }
     Ok(finished)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fetched_with_rows(rows: Value) -> GraphFetched {
+        GraphFetched {
+            key: "demo_result".to_string(),
+            dataset: "demo".to_string(),
+            status: 200,
+            latency: 0.0,
+            size: 0,
+            body: json!({
+                "fields": [
+                    {"id": "color", "title": "color", "data_type": "string", "type": "DIMENSION", "legend_item_id": 0},
+                    {"id": "value", "title": "value", "data_type": "integer", "type": "MEASURE", "legend_item_id": 1},
+                ],
+                "result_data": [{"rows": rows}],
+            }),
+            data_export: None,
+        }
+    }
+
+    #[test]
+    fn color_ordering_sorts_rows_in_place() {
+        let config = json!({
+            "colors": [{"guid": "color", "title": "color", "type": "DIMENSION", "data_type": "string"}],
+        });
+        let mut fetched = vec![
+            fetched_with_rows(json!([
+                {"data": ["b", 2], "legend": [0, 1]},
+                {"data": ["a", 1], "legend": [0, 1]},
+                {"data": ["c", 3], "legend": [0, 1]},
+            ])),
+            fetched_with_rows(json!([
+                {"data": ["z", 9], "legend": [0, 1]},
+                {"data": ["y", 8], "legend": [0, 1]},
+            ])),
+        ];
+        sort_fetched_by_color(&config, &mut fetched).expect("sort");
+        let color = |response: &GraphFetched, index: usize| {
+            response.body.pointer(&format!("/result_data/0/rows/{index}/data/0")).cloned()
+        };
+        assert_eq!(color(&fetched[0], 0), Some(json!("a")));
+        assert_eq!(color(&fetched[0], 2), Some(json!("c")));
+        assert_eq!(color(&fetched[1], 0), Some(json!("y")));
+        assert_eq!(color(&fetched[1], 1), Some(json!("z")));
+    }
+
+    #[test]
+    fn without_a_colour_field_the_rows_stay_as_fetched() {
+        let config = json!({});
+        let mut fetched = vec![fetched_with_rows(json!([
+            {"data": ["b", 2], "legend": [0, 1]},
+            {"data": ["a", 1], "legend": [0, 1]},
+        ]))];
+        sort_fetched_by_color(&config, &mut fetched).expect("no colour sort");
+        assert_eq!(fetched[0].body.pointer("/result_data/0/rows/0/data/0"), Some(&json!("b")));
+        assert_eq!(fetched[0].body.pointer("/result_data/0/rows/1/data/0"), Some(&json!("a")));
+    }
 }

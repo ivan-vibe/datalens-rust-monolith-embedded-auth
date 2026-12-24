@@ -40,7 +40,7 @@
 //! GraphRenderer::Gravity if gravity_donut => crate::gravity_donut::prepare(shared, params, &datasets),
 //! // ... finish match (`lang` is `ui_run_inner`'s user language; pass `"en"` when unavailable):
 //! GraphRenderer::Gravity if gravity_donut => {
-//!     crate::gravity_donut::finish_with_lang(&prepared, &fetched, &state.default_color_palette, lang)
+//!     crate::gravity_donut::finish_with_lang(&mut prepared, &fetched, &state.default_color_palette, lang)
 //! }
 //! ```
 
@@ -1513,7 +1513,7 @@ pub fn build_donut_data(
 /// The export column header is localized (`Categories` for the default/en UI,
 /// `Категории` for ru); use [`finish_with_lang`] to pass the request language explicitly.
 pub fn finish(
-    prepared: &crate::graph_engine::GraphPrepared,
+    prepared: &mut crate::graph_engine::GraphPrepared,
     fetched: &[crate::graph_engine::GraphFetched],
     default_palette_id: &str,
 ) -> Result<crate::graph_engine::GraphFinished, String> {
@@ -1523,7 +1523,7 @@ pub fn finish(
 /// [`finish`] with the request user language (`"en"`/`"ru"`), matching `finishRunRaw`'s
 /// `localize` of the `categories` export header.
 pub fn finish_with_lang(
-    prepared: &crate::graph_engine::GraphPrepared,
+    prepared: &mut crate::graph_engine::GraphPrepared,
     fetched: &[crate::graph_engine::GraphFetched],
     default_palette_id: &str,
     lang: &str,
@@ -1565,7 +1565,7 @@ pub fn finish_with_lang(
         });
     }
     let mut sources = Map::new();
-    for (request, response) in prepared.requests.iter().zip(fetched.iter()) {
+    for (request, response) in prepared.requests.iter_mut().zip(fetched.iter()) {
         let mut source = Map::new();
         source.insert("sourceId".to_string(), json!(request.key));
         source.insert("sourceType".to_string(), json!("bi_datasets"));
@@ -1573,7 +1573,7 @@ pub fn finish_with_lang(
         source.insert("latency".to_string(), json!(response.latency));
         source.insert("size".to_string(), json!(response.size));
         source.insert("datasetId".to_string(), json!(request.dataset));
-        source.insert("data".to_string(), request.body.clone());
+        source.insert("data".to_string(), std::mem::take(&mut request.body));
         sources.insert(request.key.clone(), Value::Object(source));
     }
     Ok(crate::graph_engine::GraphFinished {
@@ -1605,7 +1605,7 @@ pub fn run_with_lang(
     default_palette_id: &str,
     lang: &str,
 ) -> Result<(crate::graph_engine::GraphPrepared, crate::graph_engine::GraphFinished), String> {
-    let prepared = prepare(shared, params, datasets)?;
+    let mut prepared = prepare(shared, params, datasets)?;
     let mut responses = Vec::with_capacity(fetched.len());
     for (key, body, status, latency, size, data_export) in fetched {
         responses.push(crate::graph_engine::GraphFetched {
@@ -1623,7 +1623,13 @@ pub fn run_with_lang(
             data_export: data_export.clone(),
         });
     }
-    let finished = finish_with_lang(&prepared, &responses, default_palette_id, lang)?;
+    // `finish` moves the request bodies into `sources`; `run` returns the prepared requests to
+    // its harness callers, so keep the bodies those callers passed in.
+    let request_bodies: Vec<Value> = prepared.requests.iter().map(|request| request.body.clone()).collect();
+    let finished = finish_with_lang(&mut prepared, &responses, default_palette_id, lang)?;
+    for (request, body) in prepared.requests.iter_mut().zip(request_bodies) {
+        request.body = body;
+    }
     Ok((prepared, finished))
 }
 
@@ -1746,7 +1752,7 @@ mod parity {
                 ),
             },
         );
-        let prepared = prepare(&shared, &params, &datasets).expect("prepare");
+        let mut prepared = prepare(&shared, &params, &datasets).expect("prepare");
         assert_eq!(prepared.requests.len(), 1, "one data-api request");
         assert_eq!(prepared.requests[0].body, expected_request, "request body");
         let fetched = vec![crate::graph_engine::GraphFetched {
@@ -1758,7 +1764,7 @@ mod parity {
             body: data_api,
             data_export: None,
         }];
-        let finished = finish(&prepared, &fetched, "default20").expect("finish");
+        let finished = finish(&mut prepared, &fetched, "default20").expect("finish");
         let expected_data = expected.get("data").cloned().unwrap_or(Value::Null);
         assert_eq!(
             serde_json::to_string(&finished.data).unwrap(),
