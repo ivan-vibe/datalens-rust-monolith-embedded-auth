@@ -5587,13 +5587,9 @@ async fn run_rust_pivot(
         shared,
     )
     .await;
-    let data = crate::pivot_engine::build_data(shared, &params, &body, lang, sparklines.as_ref())
+    let data = crate::pivot_engine::build_data_view(shared, &params, &body, lang, sparklines.as_ref())
         .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?;
-    let rows_length = data
-        .get("rows")
-        .and_then(Value::as_array)
-        .map(|rows| rows.len())
-        .unwrap_or(0);
+    let rows_length = data.rows_len();
     let config = crate::pivot_engine::build_config(shared, &params, rows_length)
         .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot config: {message}")))?;
     let mut extra = crate::pivot_engine::build_extra(
@@ -5613,36 +5609,30 @@ async fn run_rust_pivot(
         - config_resolving
         - latency as f64)
         .max(0.0);
-    let envelope = crate::pivot_engine::build_envelope(crate::pivot_engine::EnvelopeInput {
+    // The envelope is written straight into one response buffer: `data` is serialized from
+    // the typed pivot view (or the legacy `Value` on the fallback path) instead of being
+    // moved into another `json!` tree, and `config` is escaped once.
+    let response = crate::pivot_engine::write_envelope(crate::pivot_engine::PivotEnvelopeInput {
         params: &params,
         dataset,
         request_body: &request_body,
         response: &body,
-        data,
-        config,
-        extra,
+        data: &data,
+        config: &config,
+        extra: &extra,
         status: status.as_u16(),
         latency_ms: latency,
         js_execution_ms: js_execution,
         size,
-        entry_id: meta_entry_id,
-        key: meta_key,
-        rev_id: meta_rev,
+        entry_id: &meta_entry_id,
+        key: &meta_key,
+        rev_id: &meta_rev,
         response_id,
         elapsed_ms: elapsed,
     })
-    .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot envelope: {message}")))?;
-    let mut buffer = BytesMut::with_capacity(16 * 1024);
-    {
-        let mut writer = (&mut buffer).writer();
-        serde_json::to_writer(&mut writer, &envelope)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    }
+    .map_err(|(status, message)| (status, format!("pivot envelope: {message}")))?;
     record_stage("pivot.build", build_started.elapsed().as_secs_f64() * 1000.0);
-    Ok(axum::response::Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(response_body(buffer))
-        .expect("pivot response"))
+    Ok(response)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

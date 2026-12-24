@@ -61,6 +61,7 @@ mod local_http;
 pub mod msgpack;
 pub mod pipeline;
 mod pivot_engine;
+mod pivot_view;
 mod typed_data;
 mod proxy;
 mod raw_envelope;
