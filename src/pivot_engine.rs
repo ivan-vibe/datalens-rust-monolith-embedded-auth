@@ -5929,7 +5929,6 @@ fn typed_colorize_rows_by_field_background(
 /// `colorize_rows_by_color_field` over the typed rows: a gradient background from the
 /// numeric `color` annotation, across the whole value range of the table.
 fn typed_colorize_rows_by_color_field(
-    ctx: &TypedSimpleContext<'_>,
     shared: &Value,
     rows: &mut [RowView<'_>],
     rows_data: &[dl_api::dto::PivotRow],
@@ -6374,14 +6373,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            typed_colorize_rows_by_color_field(
-                ctx,
-                shared,
-                &mut rows,
-                rows_data,
-                &annotations,
-                colors,
-            );
+            typed_colorize_rows_by_color_field(shared, &mut rows, rows_data, &annotations, colors);
         }
 
         // ---- head ---------------------------------------------------------------
@@ -7969,6 +7961,127 @@ mod pivot_forms_tests {
         let typed_ms = typed_time.as_secs_f64() * 1000.0 / iterations as f64;
         println!(
             "nested-columns pivot 200x24 (2 levels): legacy {legacy_ms:.3} ms, typed {typed_ms:.3} ms ({:.2}x)",
+            legacy_ms / typed_ms
+        );
+    }
+
+    /// `columned_shared` + gradient bars, continuous `backgroundSettings` and chart-wide
+    /// `colors` (against the same measure).
+    fn large_colored_bars_shared() -> Value {
+        let mut shared = columned_shared();
+        shared["visualization"]["placeholders"][2]["items"][0]["barsSettings"] = json!({
+            "enabled": true,
+            "showLabels": true,
+            "scale": {"mode": "auto"},
+            "colorSettings": {"colorType": "gradient", "settings": {
+                "gradientType": "2-point",
+                "palette": "blue",
+                "reversed": false,
+                "thresholds": {"mode": "auto"}
+            }},
+            "showBarsInTotals": false
+        });
+        shared["visualization"]["placeholders"][2]["items"][0]["backgroundSettings"] = json!({
+            "enabled": true,
+            "colorFieldGuid": "m1",
+            "settings": {
+                "isContinuous": true,
+                "paletteState": {},
+                "gradientState": {
+                    "reversed": false,
+                    "gradientMode": "2-point",
+                    "thresholdsMode": "auto",
+                    "gradientPalette": "blue"
+                }
+            }
+        });
+        shared["colors"] = json!([{
+            "guid": "m1", "title": "Orders", "type": "MEASURE", "data_type": "integer"
+        }]);
+        shared["colorsConfig"] = json!({
+            "gradientMode": "2-point", "gradientPalette": "blue", "reversed": false
+        });
+        shared
+    }
+
+    /// The 200 x 24 flat fixture with a `background-color` and a `color` annotation triple
+    /// in every value cell (both annotation pivot items reference the measure's legend).
+    fn large_colored_bars_response() -> Value {
+        let mut response = large_simple_pivot_response();
+        for row in response["pivot_data"]["rows"].as_array_mut().unwrap() {
+            for cell in row["values"].as_array_mut().unwrap() {
+                let value = cell[0][0].clone();
+                let triples = cell.as_array_mut().unwrap();
+                triples.push(json!([value.clone(), 2, 5]));
+                triples.push(json!([value, 2, 6]));
+            }
+        }
+        let structure = response["pivot"]["structure"].as_array_mut().unwrap();
+        structure.push(json!({
+            "pivot_item_id": 5, "legend_item_ids": [2],
+            "role_spec": {"role": "pivot_annotation", "annotation_type": "background-color"},
+            "title": ""
+        }));
+        structure.push(json!({
+            "pivot_item_id": 6, "legend_item_ids": [2],
+            "role_spec": {"role": "pivot_annotation", "annotation_type": "color"},
+            "title": ""
+        }));
+        response
+    }
+
+    /// DB-free benchmark of the 200 x 24 pivot with gradient bars, the continuous field
+    /// background and the chart-wide color annotation: legacy `build_data` vs the typed
+    /// fast path. Run: `cargo test --release pivot -- --include-ignored --nocapture measure_colored_bars_fast_path`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_colored_bars_fast_path() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let shared = large_colored_bars_shared();
+        let response = large_colored_bars_response();
+        let typed = typed_fixture(&response);
+        let iterations = 20;
+        let legacy = || {
+            let start = Instant::now();
+            let value = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+            let bytes = serde_json::to_vec(&value).unwrap();
+            (start.elapsed(), bytes.len(), bytes)
+        };
+        let typed_run = || {
+            let start = Instant::now();
+            let value = build_data_view_typed(&shared, &typed, None, "ru")
+                .unwrap()
+                .expect("colored bars typed fast path");
+            assert!(value.is_view());
+            let bytes = serde_json::to_vec(&value).unwrap();
+            (start.elapsed(), bytes.len(), bytes)
+        };
+        let (_, legacy_len, legacy_bytes) = legacy();
+        let (_, typed_len, typed_bytes) = typed_run();
+        assert_eq!(legacy_len, typed_len);
+        let legacy_value: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        let typed_value: Value = serde_json::from_slice(&typed_bytes).unwrap();
+        assert_eq!(legacy_value, typed_value, "colored bars typed vs legacy parity");
+        assert!(
+            legacy_value["rows"][0]["cells"][1]["css"]["backgroundColor"].is_string(),
+            "the background overlay must be present"
+        );
+        assert_eq!(legacy_value["rows"][0]["cells"][1]["view"], json!("bar"));
+        let mut legacy_time = Duration::ZERO;
+        let mut typed_time = Duration::ZERO;
+        for _ in 0..iterations {
+            let (elapsed, _, bytes) = legacy();
+            black_box(bytes);
+            legacy_time += elapsed;
+            let (elapsed, _, bytes) = typed_run();
+            black_box(bytes);
+            typed_time += elapsed;
+        }
+        let legacy_ms = legacy_time.as_secs_f64() * 1000.0 / iterations as f64;
+        let typed_ms = typed_time.as_secs_f64() * 1000.0 / iterations as f64;
+        println!(
+            "colored+bars pivot 200x24 (bars+background+color annotation): legacy {legacy_ms:.3} ms, typed {typed_ms:.3} ms ({:.2}x)",
             legacy_ms / typed_ms
         );
     }
