@@ -5674,25 +5674,31 @@ async fn run_rust_pivot(
                         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
                     materialized_body = Some(value);
                     let value = materialized_body.as_ref().expect("just materialized");
-                    crate::pivot_engine::build_data_view(
-                        shared,
-                        &params,
-                        value,
-                        lang,
-                        sparklines.as_ref(),
+                    crate::pivot_engine::PivotData::Legacy(
+                        crate::pivot_engine::build_data(
+                            shared,
+                            &params,
+                            value,
+                            lang,
+                            sparklines.as_ref(),
+                        )
+                        .map_err(|message| {
+                            (StatusCode::BAD_REQUEST, format!("pivot data: {message}"))
+                        })?,
                     )
-                    .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?
                 }
             }
         }
-        PivotFetched::Json { body, .. } => crate::pivot_engine::build_data_view(
-            shared,
-            &params,
-            body,
-            lang,
-            sparklines.as_ref(),
-        )
-        .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?,
+        PivotFetched::Json { body, .. } => crate::pivot_engine::PivotData::Legacy(
+            crate::pivot_engine::build_data(
+                shared,
+                &params,
+                body,
+                lang,
+                sparklines.as_ref(),
+            )
+            .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?,
+        ),
     };
     // The envelope/extra metadata (`blocks`, `fields`, `data_export`): the materialized
     // body for the fallback / HTTP paths, or the small typed meta view on the fast path.

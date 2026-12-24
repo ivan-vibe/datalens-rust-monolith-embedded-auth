@@ -6,7 +6,7 @@
 //!
 //! This module is the typed representation of the same
 //! `{"head": [...], "rows": [...], "footer": [...]}` wire object for the fast path that
-//! `pivot_engine::build_data_view` takes for simple pivots (see its eligibility gate).
+//! `pivot_engine::build_data_view_typed` takes for simple pivots (see its eligibility gate).
 //! Cells keep the source `Value`s / `&str`s / `f64`s where possible and compute only the
 //! strings the wire format actually needs (cell ids and formatted values). Serialization
 //! streams straight into the response buffer with `serde_json`, so no intermediate `Map`
@@ -231,7 +231,7 @@ pub struct ValueCell<'a> {
     pub formatted_value: Option<String>,
     /// When present the cell is a sparkline: `type` becomes `"sparkline"`, `value` is the
     /// series, and `dates`/`secondary`/`secondaryDates` plus the view options are added.
-    pub sparkline: Option<SparklineCell<'a>>,
+    pub sparkline: Option<Box<SparklineCell<'a>>>,
 }
 
 impl Serialize for ValueCell<'_> {
