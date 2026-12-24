@@ -4091,10 +4091,13 @@ fn write_json_string(out: &mut Vec<u8>, value: &str) {
 impl StreamTableData<'_> {
     /// Direct JSON writer: fixed keys go through `extend_from_slice`, values are serialized
     /// straight into the destination buffer. No per-cell `Serialize` map and no Value tree.
-    fn into_raw_json(self) -> Option<Box<serde_json::value::RawValue>> {
-        let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+    ///
+    /// The caller appends this raw JSON value to the response envelope directly (it must be
+    /// followed by more bytes or the closing brace), so the table data is never materialized
+    /// in a separate `Vec<u8>` / `RawValue` first.
+    fn write_raw_json(self, out: &mut Vec<u8>) {
         out.extend_from_slice(br#"{"head":"#);
-        write_json_value(&mut out, &Value::Array(self.head));
+        write_json_value(out, &Value::Array(self.head));
         out.extend_from_slice(br#","rows":["#);
         for (row_index, row) in self.rows.iter().enumerate() {
             if row_index > 0 {
@@ -4111,7 +4114,7 @@ impl StreamTableData<'_> {
                     out.push(b',');
                 }
                 out.extend_from_slice(br#"{"fieldId":"#);
-                write_json_string(&mut out, column.guid);
+                write_json_string(out, column.guid);
                 let raw = column
                     .index
                     .and_then(|index| data.get(index))
@@ -4121,23 +4124,23 @@ impl StreamTableData<'_> {
                 } else if raw.is_array() {
                     let text = serde_json::to_string(raw).unwrap_or_default();
                     out.extend_from_slice(br#","value":"#);
-                    write_json_string(&mut out, &text);
+                    write_json_string(out, &text);
                 } else if column.markup {
                     out.extend_from_slice(br#","type":"markup","value":"#);
-                    write_json_value(&mut out, raw);
+                    write_json_value(out, raw);
                 } else if column.tree {
                     let text = table_string(raw);
                     out.extend_from_slice(br#","value":"#);
-                    write_json_string(&mut out, &text);
+                    write_json_string(out, &text);
                     if let Ok(parsed) = serde_json::from_str::<Vec<Value>>(&text) {
                         if let Some(last) = parsed.last() {
                             out.extend_from_slice(br#","treeNode":"#);
-                            write_json_string(&mut out, &text);
+                            write_json_string(out, &text);
                             out.extend_from_slice(br#","treeOffset":"#);
-                            write_json_value(&mut out, &json!(parsed.len()));
+                            write_json_value(out, &json!(parsed.len()));
                             out.extend_from_slice(br#","treeNodeState":"#);
                             write_json_string(
-                                &mut out,
+                                out,
                                 if tree_state_contains_path(&self.tree_state, &parsed) {
                                     "open"
                                 } else {
@@ -4145,23 +4148,23 @@ impl StreamTableData<'_> {
                                 },
                             );
                             out.extend_from_slice(br#","value":"#);
-                            write_json_value(&mut out, last);
+                            write_json_value(out, last);
                         }
                     }
                 } else if table_is_number_type(&column.data_type) {
                     out.extend_from_slice(br#","type":"number""#);
                     if column.bars {
-                        write_bar_fields(&mut out, column.item, raw);
+                        write_bar_fields(out, column.item, raw);
                     } else if let Some(number) = table_parse_number(raw) {
                         out.extend_from_slice(br#","value":"#);
-                        write_metric_number(&mut out, number);
+                        write_metric_number(out, number);
                     } else {
                         out.extend_from_slice(br#","value":"#);
-                        write_json_value(&mut out, raw);
+                        write_json_value(out, raw);
                     }
                 } else {
                     out.extend_from_slice(br#","value":"#);
-                    write_json_value(&mut out, raw);
+                    write_json_value(out, raw);
                 }
                 if let Some(index) = self.drill_index {
                     let value = data.get(index).unwrap_or(&Value::Null);
@@ -4169,7 +4172,7 @@ impl StreamTableData<'_> {
                         out.extend_from_slice(br#","drillDownFilterValue":"__ISNULL_""#);
                     } else if !value.is_object() {
                         out.extend_from_slice(br#","drillDownFilterValue":"#);
-                        write_json_string(&mut out, &table_string(value));
+                        write_json_string(out, &table_string(value));
                     }
                 }
                 if let Some((continuous, colors)) = &column.background {
@@ -4177,7 +4180,7 @@ impl StreamTableData<'_> {
                         Some(color) => {
                             out.extend_from_slice(br#","css":"#);
                             write_json_value(
-                                &mut out,
+                                out,
                                 &json!({"backgroundColor": color, "color": "#FFF"}),
                             );
                         }
@@ -4194,11 +4197,9 @@ impl StreamTableData<'_> {
         out.extend_from_slice(b"]");
         if !self.footer.is_empty() {
             out.extend_from_slice(br#","footer":"#);
-            write_json_value(&mut out, &Value::Array(self.footer));
+            write_json_value(out, &Value::Array(self.footer));
         }
         out.push(b'}');
-        let text = String::from_utf8(out).ok()?;
-        serde_json::value::RawValue::from_string(text).ok()
     }
 }
 
@@ -4206,176 +4207,16 @@ impl StreamTableData<'_> {
 pub enum TableData<'a> {
     Legacy(Value),
     Typed(StreamTableData<'a>),
-    Raw(Box<serde_json::value::RawValue>),
-}
-
-impl serde::Serialize for TableData<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            TableData::Legacy(value) => value.serialize(serializer),
-            TableData::Typed(value) => value.serialize(serializer),
-            TableData::Raw(value) => value.serialize(serializer),
-        }
-    }
-}
-
-impl serde::Serialize for StreamTableData<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("head", &self.head)?;
-        map.serialize_entry("rows", &RowsRef { table: self })?;
-        map.end()
-    }
-}
-
-struct RowsRef<'a, 'b> {
-    table: &'b StreamTableData<'a>,
-}
-impl serde::Serialize for RowsRef<'_, '_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.table.rows.len()))?;
-        for (row_index, row) in self.table.rows.iter().enumerate() {
-            seq.serialize_element(&RowRef { table: self.table, row, row_index })?;
-        }
-        seq.end()
-    }
-}
-
-struct RowRef<'a, 'b> {
-    table: &'b StreamTableData<'a>,
-    row: &'a Value,
-    row_index: usize,
-}
-impl serde::Serialize for RowRef<'_, '_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry(
-            "cells",
-            &CellsRef { table: self.table, row: self.row, row_index: self.row_index },
-        )?;
-        map.end()
-    }
-}
-
-struct CellsRef<'a, 'b> {
-    table: &'b StreamTableData<'a>,
-    row: &'a Value,
-    row_index: usize,
-}
-impl serde::Serialize for CellsRef<'_, '_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.table.columns.len()))?;
-        for column in &self.table.columns {
-            seq.serialize_element(&CellRef {
-                table: self.table,
-                row: self.row,
-                row_index: self.row_index,
-                column,
-            })?;
-        }
-        seq.end()
-    }
-}
-
-struct CellRef<'a, 'b> {
-    table: &'b StreamTableData<'a>,
-    row: &'a Value,
-    row_index: usize,
-    column: &'b StreamColumn<'a>,
-}
-
-impl serde::Serialize for CellRef<'_, '_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let raw = self
-            .row
-            .get("data")
-            .and_then(Value::as_array)
-            .and_then(|data| self.column.index.and_then(|index| data.get(index)))
-            .unwrap_or(&Value::Null);
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("fieldId", self.column.guid)?;
-        if raw.is_null() {
-            map.serialize_entry("value", &Value::Null)?;
-        } else if raw.is_array() {
-            let text = serde_json::to_string(raw).unwrap_or_default();
-            map.serialize_entry("value", &text)?;
-        } else if self.column.markup {
-            map.serialize_entry("type", "markup")?;
-            map.serialize_entry("value", raw)?;
-        } else if self.column.tree {
-            let text = table_string(raw);
-            map.serialize_entry("value", &text)?;
-            if let Ok(parsed) = serde_json::from_str::<Vec<Value>>(&text) {
-                if let Some(last) = parsed.last() {
-                    map.serialize_entry("treeNode", &text)?;
-                    map.serialize_entry("treeOffset", &parsed.len())?;
-                    map.serialize_entry(
-                        "treeNodeState",
-                        if tree_state_contains_path(&self.table.tree_state, &parsed) {
-                            "open"
-                        } else {
-                            "closed"
-                        },
-                    )?;
-                    map.serialize_entry("value", last)?;
-                }
-            }
-        } else if table_is_number_type(&self.column.data_type) {
-            map.serialize_entry("type", "number")?;
-            if self.column.bars {
-                let (value, formatted_value, bar_color, _) =
-                    table_bar_cell(self.column.item, raw);
-                map.serialize_entry("value", &value)?;
-                map.serialize_entry("formattedValue", &formatted_value)?;
-                map.serialize_entry("barColor", &bar_color)?;
-            } else if let Some(number) = table_parse_number(raw) {
-                map.serialize_entry("value", &metric_json_number(number))?;
-            } else {
-                map.serialize_entry("value", raw)?;
-            }
-        } else {
-            map.serialize_entry("value", raw)?;
-        }
-        if let Some(index) = self.table.drill_index {
-            let data = self
-                .row
-                .get("data")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let value = data.get(index).unwrap_or(&Value::Null);
-            if value.is_null() {
-                map.serialize_entry("drillDownFilterValue", "__ISNULL_")?;
-            } else if !value.is_object() {
-                map.serialize_entry("drillDownFilterValue", &table_string(value))?;
-            }
-        }
-        if let Some((continuous, colors)) = &self.column.background {
-            match colors.get(self.row_index).and_then(|color| color.as_ref()) {
-                Some(color) => {
-                    map.serialize_entry("css", &json!({"backgroundColor": color, "color": "#FFF"}))?;
-                }
-                None if *continuous => {
-                    map.serialize_entry("css", &json!({}))?;
-                }
-                None => {}
-            }
-        }
-        map.end()
-    }
 }
 
 fn table_typed_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // Direct token writer/footer experiment: contract-complete but the quiet-host A/B
-        // was neutral (v202 vs v169 within noise). Keep it available with TABLE_TYPED=1;
-        // the legacy Value builder is the safe default.
+        // Direct token writer/footer path: contract-complete, and it now writes `data`
+        // straight into the response envelope (no `RawValue` copy). The quiet-host A/B
+        // before that change was neutral (v202 vs v169 within noise); keep it available
+        // with TABLE_TYPED=1 and the legacy Value builder as the safe default until a
+        // fresh end-to-end measurement.
         std::env::var("TABLE_TYPED")
             .map(|value| value == "1" || value == "true")
             .unwrap_or(false)
@@ -4836,74 +4677,6 @@ fn table_config(
     config
 }
 
-/// Flat-table `/api/run` answer, serialized in one pass from borrowed values (same
-/// envelope layout as the metric path).
-#[derive(serde::Serialize)]
-struct TableEnvelope<'a> {
-    sources: std::collections::BTreeMap<&'a str, MetricSource<'a>>,
-    #[serde(rename = "uiScheme")]
-    ui_scheme: Option<()>,
-    params: &'a Value,
-    #[serde(rename = "usedParams")]
-    used_params: &'a Value,
-    #[serde(rename = "actionParams")]
-    action_params: EmptyObject,
-    #[serde(rename = "widgetConfig")]
-    widget_config: EmptyObject,
-    #[serde(rename = "defaultParams")]
-    default_params: EmptyObject,
-    extra: std::sync::Arc<Value>,
-    timings: MetricTimings,
-    data: TableData<'a>,
-    config: &'a str,
-    #[serde(rename = "highchartsConfig")]
-    highcharts_config: &'static str,
-    #[serde(rename = "dataExport")]
-    data_export: std::collections::BTreeMap<&'a str, &'a Value>,
-    #[serde(rename = "_confStorageConfig")]
-    conf_storage_config: &'a Value,
-    key: &'a Value,
-    id: &'a str,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(rename = "revId")]
-    rev_id: &'a Value,
-}
-
-/// Graph `/api/run` answer; `sources` is the finished graph builder's object,
-/// `config`/`highchartsConfig` are the two JSON strings the contract requires.
-#[derive(serde::Serialize)]
-struct GraphEnvelope<'a> {
-    sources: &'a Value,
-    #[serde(rename = "uiScheme")]
-    ui_scheme: Option<()>,
-    params: &'a Value,
-    #[serde(rename = "usedParams")]
-    used_params: &'a Value,
-    #[serde(rename = "actionParams")]
-    action_params: EmptyObject,
-    #[serde(rename = "widgetConfig")]
-    widget_config: EmptyObject,
-    #[serde(rename = "defaultParams")]
-    default_params: EmptyObject,
-    extra: Value,
-    timings: MetricTimings,
-    data: &'a crate::graph_engine::GraphData,
-    config: &'a str,
-    #[serde(rename = "highchartsConfig")]
-    highcharts_config: &'a str,
-    #[serde(rename = "dataExport")]
-    data_export: &'a Value,
-    #[serde(rename = "_confStorageConfig")]
-    conf_storage_config: &'a Value,
-    key: &'a Value,
-    id: &'a str,
-    #[serde(rename = "type")]
-    kind: &'a str,
-    #[serde(rename = "revId")]
-    rev_id: &'a Value,
-}
-
 /// Move the flat-table `Value` body apart (fields / first-chunk rows / data_export) instead
 /// of deep-cloning it; the rest of the parsed body is dropped.
 fn take_table_value_parts(mut body: Value) -> (Vec<Value>, Vec<Value>, Value) {
@@ -5351,14 +5124,7 @@ async fn run_table_shared(
     let (data, rows_length) = match typed {
         Some(data) => {
             let rows_length = data.rows_len();
-            match data.into_raw_json() {
-                Some(raw) => (TableData::Raw(raw), rows_length),
-                None => {
-                    // Should not happen for a valid table; report a minimal valid data
-                    // object rather than breaking the envelope.
-                    (TableData::Raw(serde_json::value::RawValue::from_string("{\"head\":[],\"rows\":[]}".to_string()).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "typed table: raw json".to_string()))?), rows_length)
-                }
-            }
+            (TableData::Typed(data), rows_length)
         }
         None => {
             let data = table_build_data(
@@ -5428,37 +5194,39 @@ async fn run_table_shared(
     sources.insert(source_id.as_str(), source);
     let mut data_export = std::collections::BTreeMap::new();
     data_export.insert(source_id.as_str(), &data_export_value);
-    let envelope = TableEnvelope {
-        sources,
-        ui_scheme: None,
-        params: &params,
-        used_params: &used_params,
-        action_params: EmptyObject {},
-        widget_config: EmptyObject {},
-        default_params: EmptyObject {},
-        extra,
-        timings,
-        data,
-        config: &config,
-        highcharts_config: "{}",
-        data_export,
-        conf_storage_config: &conf,
-        key: &meta_key,
-        id: response_id,
-        kind: "table_wizard_node",
-        rev_id: &meta_rev,
-    };
-    let mut buffer = BytesMut::with_capacity(16 * 1024);
-    {
-        let mut writer = (&mut buffer).writer();
-        serde_json::to_writer(&mut writer, &envelope)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // C2: write the response into one buffer. The envelope members serialize straight from
+    // the borrowed values; the typed table's raw JSON writer appends its `data` value directly
+    // (no `Vec<u8>` -> `RawValue` -> envelope second copy).
+    let io_error = |error: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    let mut envelope = crate::raw_envelope::Envelope::with_capacity(16 * 1024);
+    envelope.member_serialize("sources", &sources).map_err(io_error)?;
+    envelope.member_raw("uiScheme", "null").map_err(io_error)?;
+    envelope.member_value("params", &params).map_err(io_error)?;
+    envelope.member_value("usedParams", &used_params).map_err(io_error)?;
+    envelope.member_raw("actionParams", "{}").map_err(io_error)?;
+    envelope.member_raw("widgetConfig", "{}").map_err(io_error)?;
+    envelope.member_raw("defaultParams", "{}").map_err(io_error)?;
+    envelope.member_value("extra", extra.as_ref()).map_err(io_error)?;
+    envelope.member_serialize("timings", &timings).map_err(io_error)?;
+    match data {
+        TableData::Legacy(value) => envelope.member_value("data", &value).map_err(io_error)?,
+        TableData::Typed(typed) => envelope
+            .member_raw_json("data", |out| {
+                typed.write_raw_json(out);
+                Ok(())
+            })
+            .map_err(io_error)?,
     }
+    envelope.member_json_literal("config", &config).map_err(io_error)?;
+    envelope.member_json_literal("highchartsConfig", "{}").map_err(io_error)?;
+    envelope.member_serialize("dataExport", &data_export).map_err(io_error)?;
+    envelope.member_value("_confStorageConfig", &conf).map_err(io_error)?;
+    envelope.member_value("key", &meta_key).map_err(io_error)?;
+    envelope.member_str("id", response_id).map_err(io_error)?;
+    envelope.member_str("type", "table_wizard_node").map_err(io_error)?;
+    envelope.member_value("revId", &meta_rev).map_err(io_error)?;
     record_stage("table.reply", build_started.elapsed().as_secs_f64() * 1000.0);
-    Ok(axum::response::Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(response_body(buffer))
-        .expect("table response"))
+    envelope.finish()
 }
 
 /// Pivot table (`pivotTable`) Rust path: the data-api request, the
@@ -6340,7 +6108,7 @@ fn gravity_classic_fallback(
 }
 
 /// Geo (`ymap_wizard_node`) path: the builder lives in `geo_engine`; this wrapper only
-/// supplies the shared envelope (`GraphEnvelope`) exactly like the graph/metric paths.
+/// supplies the shared envelope exactly like the graph/metric paths.
 async fn run_rust_geo(
     state: &Arc<AppState>,
     shared: &Value,
@@ -6353,13 +6121,7 @@ async fn run_rust_geo(
     scope: &RequestScope,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     let answer = crate::geo_engine::run(state, shared, params, &scope.headers).await?;
-    // Geo keeps its plain `Value` data; the shared graph envelope takes the typed wrapper.
-    let geo_data = crate::graph_engine::GraphData::Value(answer.data);
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-    let config_text = serde_json::to_string(&answer.config)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let highcharts_text = serde_json::to_string(&answer.library)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let (params, used_params) = chart_params(
         shared,
         params,
@@ -6379,40 +6141,73 @@ async fn run_rust_geo(
         "key": meta_key,
         "revId": meta_rev,
     });
-    let envelope = GraphEnvelope {
-        sources: &answer.sources,
-        ui_scheme: None,
-        params: &params,
-        used_params: &used_params,
-        action_params: EmptyObject {},
-        widget_config: EmptyObject {},
-        default_params: EmptyObject {},
-        extra,
-        timings: MetricTimings {
-            config_resolving: (elapsed - answer.latency_ms as f64).max(0.0),
-            data_fetching: answer.latency_ms as f64,
-            js_execution: 0.0,
-        },
-        data: &geo_data,
-        config: &config_text,
-        highcharts_config: &highcharts_text,
-        data_export: &answer.data_export,
-        conf_storage_config: &conf,
-        key: &meta_key,
-        id: response_id,
-        kind: "ymap_wizard_node",
-        rev_id: &meta_rev,
+    let timings = MetricTimings {
+        config_resolving: (elapsed - answer.latency_ms as f64).max(0.0),
+        data_fetching: answer.latency_ms as f64,
+        js_execution: 0.0,
     };
-    let mut buffer = BytesMut::with_capacity(16 * 1024);
-    {
-        let mut writer = (&mut buffer).writer();
-        serde_json::to_writer(&mut writer, &envelope)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    }
-    Ok(axum::response::Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(response_body(buffer))
-        .expect("geo response"))
+    write_geo_envelope(
+        &answer,
+        &GeoEnvelopeContext {
+            params: &params,
+            used_params: &used_params,
+            extra: &extra,
+            timings: &timings,
+            conf: &conf,
+            meta_key: &meta_key,
+            meta_rev: &meta_rev,
+            response_id,
+        },
+    )
+}
+
+/// The pipeline-owned members of a geo `/api/run` envelope. The payload members
+/// (`data`, `config`, `highchartsConfig`, `sources`, `dataExport`) come from the answer.
+struct GeoEnvelopeContext<'a> {
+    params: &'a Value,
+    used_params: &'a Value,
+    extra: &'a Value,
+    timings: &'a MetricTimings,
+    conf: &'a Value,
+    meta_key: &'a Value,
+    meta_rev: &'a Value,
+    response_id: &'a str,
+}
+
+fn write_geo_envelope(
+    answer: &crate::geo_engine::GeoAnswer,
+    context: &GeoEnvelopeContext<'_>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    // C2: the response is written into one buffer. `config`/`highchartsConfig` are escaped
+    // JSON text streamed straight from the typed values (no intermediate `String` copies),
+    // and `data` is serialized from the borrowed `Value` without an envelope tree.
+    let io_error = |error: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    let mut envelope = crate::raw_envelope::Envelope::with_capacity(16 * 1024);
+    envelope.member_value("sources", &answer.sources).map_err(io_error)?;
+    envelope.member_raw("uiScheme", "null").map_err(io_error)?;
+    envelope.member_value("params", context.params).map_err(io_error)?;
+    envelope.member_value("usedParams", context.used_params).map_err(io_error)?;
+    envelope.member_raw("actionParams", "{}").map_err(io_error)?;
+    envelope.member_raw("widgetConfig", "{}").map_err(io_error)?;
+    envelope.member_raw("defaultParams", "{}").map_err(io_error)?;
+    envelope.member_value("extra", context.extra).map_err(io_error)?;
+    envelope
+        .member_serialize("timings", context.timings)
+        .map_err(io_error)?;
+    envelope.member_value("data", &answer.data).map_err(io_error)?;
+    envelope
+        .member_json_text_serialize("config", &answer.config)
+        .map_err(io_error)?;
+    envelope
+        .member_json_text_serialize("highchartsConfig", &answer.library)
+        .map_err(io_error)?;
+    envelope.member_value("dataExport", &answer.data_export).map_err(io_error)?;
+    envelope.member_value("_confStorageConfig", context.conf).map_err(io_error)?;
+    envelope.member_value("key", context.meta_key).map_err(io_error)?;
+    envelope.member_str("id", context.response_id).map_err(io_error)?;
+    envelope.member_str("type", "ymap_wizard_node").map_err(io_error)?;
+    envelope.member_value("revId", context.meta_rev).map_err(io_error)?;
+    envelope.finish()
 }
 
 async fn run_rust_graph(
@@ -9290,6 +9085,168 @@ mod table_typed_parts_tests {
     }
 
     #[test]
+    fn typed_table_raw_writer_matches_the_legacy_value_builder() {
+        let fields = vec![
+            json!({"legend_item_id": 0, "id": "dim-1", "title": "FirstOrder_Month", "data_type": "string"}),
+            json!({"legend_item_id": 1, "id": "f_sales", "title": "Sales", "data_type": "integer"}),
+            json!({"legend_item_id": 2, "id": "f_ratio", "title": "Ratio", "data_type": "float"}),
+        ];
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": [
+                    {"guid": "dim-1", "title": "FirstOrder_Month", "data_type": "string"},
+                    {"guid": "f_sales", "title": "Sales", "data_type": "integer"},
+                    {"guid": "f_ratio", "title": "Ratio", "data_type": "float"}
+                ]}]
+            },
+            "extraSettings": {}
+        });
+        let columns = table_columns(&shared);
+        let rows = vec![
+            json!({"data": ["2019-05-01", "7", "0.5"], "legend": [0, 1, 2]}),
+            json!({"data": ["2019-06-01", "9", null], "legend": [0, 1, 2]}),
+        ];
+        let params = json!({});
+        let typed = table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
+            .expect("typed table");
+        assert_eq!(typed.rows_len(), 2);
+        let mut raw = Vec::new();
+        typed.write_raw_json(&mut raw);
+        let legacy = table_build_data(
+            &shared, &fields, rows, &columns, None, &params, "en", None,
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).expect("typed json"),
+            legacy,
+            "direct writer and legacy builder must emit the same table data"
+        );
+    }
+
+    /// Manual micro-benchmark of the typed table serialization: the old route built the
+    /// table JSON in a `Vec<u8>`, validated it into a `RawValue`, then copied it into the
+    /// response envelope; the new route writes the cells straight into the envelope buffer.
+    /// 200 rows x 24 columns. Run with:
+    /// `cargo test --release measure_table_typed_direct_envelope -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_table_typed_direct_envelope() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        const ROWS: usize = 200;
+        const COLS: usize = 24;
+        const ITERATIONS: usize = 20;
+        let fields: Vec<Value> = (0..COLS)
+            .map(|index| {
+                let data_type = if index == 0 {
+                    "string"
+                } else if index % 3 == 0 {
+                    "float"
+                } else {
+                    "integer"
+                };
+                json!({
+                    "legend_item_id": index,
+                    "id": format!("f{index}"),
+                    "title": format!("Column {index}"),
+                    "data_type": data_type,
+                })
+            })
+            .collect();
+        let column_items: Vec<Value> = fields
+            .iter()
+            .map(|field| {
+                json!({
+                    "guid": field["id"],
+                    "title": field["title"],
+                    "data_type": field["data_type"],
+                })
+            })
+            .collect();
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": column_items}],
+            },
+            "extraSettings": {},
+        });
+        let columns = table_columns(&shared);
+        let legend: Vec<i64> = (0..COLS as i64).collect();
+        let rows: Vec<Value> = (0..ROWS)
+            .map(|row| {
+                let data: Vec<Value> = (0..COLS)
+                    .map(|column| {
+                        if column == 0 {
+                            json!(format!("row-{row}"))
+                        } else if column % 3 == 0 {
+                            json!(0.25 + (row * COLS + column) as f64 * 0.5)
+                        } else {
+                            json!((row * COLS + column) as i64)
+                        }
+                    })
+                    .collect();
+                json!({"data": data, "legend": legend})
+            })
+            .collect();
+        let params = json!({});
+        let build = || {
+            table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
+                .expect("typed table")
+        };
+
+        let mut old_bytes = Vec::new();
+        {
+            let typed = build();
+            let mut data = Vec::with_capacity(16 * 1024);
+            typed.write_raw_json(&mut data);
+            let raw = serde_json::value::RawValue::from_string(
+                String::from_utf8(data).expect("utf8 table json"),
+            )
+            .expect("raw table json");
+            serde_json::to_writer(&mut old_bytes, raw.as_ref()).expect("old envelope copy");
+        }
+        let mut new_bytes = Vec::new();
+        {
+            let typed = build();
+            typed.write_raw_json(&mut new_bytes);
+        }
+        assert_eq!(old_bytes, new_bytes, "old and new table data must be identical");
+
+        let mut old_time = Duration::ZERO;
+        let mut new_time = Duration::ZERO;
+        for _ in 0..ITERATIONS {
+            let typed = build();
+            let started = Instant::now();
+            let mut data = Vec::with_capacity(16 * 1024);
+            typed.write_raw_json(&mut data);
+            let raw = serde_json::value::RawValue::from_string(
+                String::from_utf8(data).expect("utf8 table json"),
+            )
+            .expect("raw table json");
+            let mut envelope = Vec::with_capacity(16 * 1024);
+            serde_json::to_writer(&mut envelope, raw.as_ref()).expect("old envelope copy");
+            old_time += started.elapsed();
+            black_box(&envelope);
+
+            let typed = build();
+            let started = Instant::now();
+            let mut envelope = Vec::with_capacity(16 * 1024);
+            typed.write_raw_json(&mut envelope);
+            new_time += started.elapsed();
+            black_box(&envelope);
+        }
+        let old_ms = old_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        let new_ms = new_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        println!(
+            "table {ROWS}x{COLS} data ({} bytes): old Vec->RawValue->envelope {old_ms:.3} ms, \
+             direct envelope {new_ms:.3} ms ({:.2}x), removed {:.3} ms",
+            new_bytes.len(),
+            old_ms / new_ms,
+            old_ms - new_ms,
+        );
+    }
+
+    #[test]
     fn typed_table_parts_match_the_value_body() {
         let response = response();
         let value = serde_json::to_value(&response).expect("value");
@@ -9304,6 +9261,80 @@ mod table_typed_parts_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod geo_envelope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn geo_envelope_keeps_the_json_string_contract() {
+        let answer = crate::geo_engine::GeoAnswer {
+            data: json!([{"layer": "points"}]),
+            config: json!({"title": "Geo \"quoted\"", "layers": [1]}),
+            library: json!({"series": [{"data": [1, 2]}]}),
+            sources: json!({"demo_result": {"data": {"ok": true}}}),
+            data_export: json!({"demo_result": {"basic": {"allowed": true}}}),
+            dataset_schema: std::sync::Arc::new(json!([])),
+            forbidden: false,
+            latency_ms: 5,
+        };
+        let params = json!({"p": [1]});
+        let used_params = json!({"p": [1]});
+        let extra = json!({"colors": ["#fff"]});
+        let timings = MetricTimings {
+            config_resolving: 1.5,
+            data_fetching: 5.0,
+            js_execution: 0.0,
+        };
+        let conf = json!({"type": "ymap_wizard_node"});
+        let meta_key = json!("chart-key");
+        let meta_rev = json!("rev-1");
+        let response = write_geo_envelope(
+            &answer,
+            &GeoEnvelopeContext {
+                params: &params,
+                used_params: &used_params,
+                extra: &extra,
+                timings: &timings,
+                conf: &conf,
+                meta_key: &meta_key,
+                meta_rev: &meta_rev,
+                response_id: "response-1",
+            },
+        )
+        .expect("geo response");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("geo body");
+        let body: Value = serde_json::from_slice(&bytes).expect("geo json");
+        let expected = json!({
+            "sources": answer.sources,
+            "uiScheme": null,
+            "params": params,
+            "usedParams": used_params,
+            "actionParams": {},
+            "widgetConfig": {},
+            "defaultParams": {},
+            "extra": extra,
+            "timings": {
+                "configResolving": timings.config_resolving,
+                "dataFetching": timings.data_fetching,
+                "jsExecution": timings.js_execution,
+            },
+            "data": answer.data,
+            "config": serde_json::to_string(&answer.config).expect("config text"),
+            "highchartsConfig": serde_json::to_string(&answer.library).expect("library text"),
+            "dataExport": answer.data_export,
+            "_confStorageConfig": conf,
+            "key": meta_key,
+            "id": "response-1",
+            "type": "ymap_wizard_node",
+            "revId": meta_rev,
+        });
+        assert_eq!(body, expected);
+    }
+}
 
 #[cfg(test)]
 mod gravity_v9_tests {
