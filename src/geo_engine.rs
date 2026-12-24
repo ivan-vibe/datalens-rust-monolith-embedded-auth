@@ -107,6 +107,7 @@ pub async fn run(
         .await
         .map_err(|(status, message)| (status, format!("geo data-api: {message}")))?;
         let status = outcome.status;
+        let size = outcome.json_len;
         let body = outcome.body;
         if !status.is_success() {
             return Err(data_fetch_error(
@@ -116,7 +117,6 @@ pub async fn run(
                 &body,
             ));
         }
-        let size = json_len(&body) as u64;
         forbidden |= body.get("data_export_forbidden") == Some(&Value::Bool(true));
         let mut source = Map::new();
         source.insert("sourceId".to_string(), json!(request.key));
@@ -164,12 +164,6 @@ pub async fn run(
 // ---------------------------------------------------------------------------------------------
 // envelope helpers shared with the graph path (`pipeline.rs`)
 // ---------------------------------------------------------------------------------------------
-
-fn json_len(value: &Value) -> usize {
-    serde_json::to_string(value)
-        .map(|text| text.len())
-        .unwrap_or(0)
-}
 
 /// `source.info.query` from a parsed data-api answer (`processor/index.ts:885-910`).
 fn blocks_query(body: &Value) -> String {

@@ -118,6 +118,19 @@ impl Envelope {
         Ok(())
     }
 
+    /// `"key": <raw JSON>` written by `write` straight into the response buffer.
+    ///
+    /// The callback must append exactly one complete JSON value. This is the streaming
+    /// counterpart of [`Self::member_serialize`]: the table data writer emits its tokens
+    /// directly (one pass, no intermediate buffer / `RawValue` copy).
+    pub fn member_raw_json<F>(&mut self, key: &str, write: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut Vec<u8>) -> io::Result<()>,
+    {
+        self.key(key);
+        write(&mut self.buffer)
+    }
+
     pub fn member_str(&mut self, key: &str, value: &str) -> io::Result<()> {
         self.key(key);
         self.buffer.push(b'"');
@@ -242,6 +255,40 @@ mod tests {
             .expect("large body");
         assert_eq!(collected.len(), large.len());
         assert_eq!(collected, large);
+    }
+
+    #[test]
+    fn json_literal_member_is_escaped_like_serde_json() {
+        let text = "{\"title\":\"a\\\"b\\\\c\\n\",\"u\":\"Москва 🙂\",\"c\":\"\\u0001\"}";
+        let mut envelope = Envelope::with_capacity(64);
+        envelope.member_json_literal("config", text).expect("literal");
+        let bytes = envelope.finish_bytes();
+        assert_eq!(
+            bytes,
+            serde_json::json!({"config": text}).to_string().as_bytes()
+        );
+        let value: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(value["config"], text);
+    }
+
+    #[tokio::test]
+    async fn raw_json_member_is_appended_unmodified() {
+        let mut envelope = Envelope::with_capacity(64);
+        envelope.member_str("before", "x").expect("member");
+        envelope
+            .member_raw_json("raw", |out| {
+                out.extend_from_slice(br#"{"n":1}"#);
+                Ok(())
+            })
+            .expect("raw member");
+        envelope.member_raw("after", "{}").expect("after");
+        let bytes = envelope.finish_bytes();
+        assert_eq!(bytes, br#"{"before":"x","raw":{"n":1},"after":{}}"#);
+        let value: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({"before": "x", "raw": {"n": 1}, "after": {}})
+        );
     }
 
     #[tokio::test]
