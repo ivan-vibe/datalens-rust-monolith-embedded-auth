@@ -32,7 +32,7 @@
 //!   * `pivot-table-columns` / `rows` / `measures` placeholders with regular
 //!     dimension/measure fields, several measures, and `Measure Names` (sent as
 //!     `ref: {type: "measure_name"}`, the backend synthesizes the pseudo-column);
-//!     no tree fields, no parameters in the placeholders;
+//!     tree fields are accepted as plain values; no parameters in the placeholders;
 //!   * drill-down hierarchies (`preprocessHierarchies`): the hierarchy item is
 //!     replaced by its field for the current `drillDownLevel`, the applied levels
 //!     become `isDrillDown` `EQ` filters, and `config.drillDown` carries the
@@ -179,10 +179,6 @@ fn is_date_field(field: &Value) -> bool {
 
 fn is_markup_field(field: &Value) -> bool {
     field_data_type(field) == "markup"
-}
-
-fn is_tree_data_type(data_type: &str) -> bool {
-    matches!(data_type, "tree_str" | "tree_int" | "tree_float")
 }
 
 /// A conservative `isMarkupItem`: markup values are `{type, content/children}`
@@ -4755,14 +4751,15 @@ impl Serialize for PivotData<'_> {
     }
 }
 
-/// The shared-config half of the fast-path gate: no hierarchies and no `Measure Values`
-/// placeholder; colors (`colors`/`colorsConfig`, the `color` annotation) and the field
-/// `barsSettings` / `backgroundSettings` annotations are modeled by the typed builder.
+/// The shared-config half of the fast-path gate: no hierarchies; colors
+/// (`colors`/`colorsConfig`, the `color` annotation) and the field `barsSettings` /
+/// `backgroundSettings` annotations are modeled by the typed builder.
 /// `colorsConfig.nullMode == "as-0"` still falls back (it styles hole cells the view
-/// does not model). `Measure Names` placeholders are allowed — the backend answers them
-/// with a `measure_name` column. Sparkline overlays are modeled by the view
-/// (`sparkline_overlay`; only option keys that would shadow a fixed value-cell field
-/// fall back), and totals plus nested column headers are part of the typed builder.
+/// does not model). `Measure Names` and `Measure Values` pseudo placeholders are allowed
+/// (the backend answers them with a `measure_name` legend; `Measure Values` only in the
+/// rows placeholder). Sparkline overlays are modeled by the view (`sparkline_overlay`;
+/// only option keys that would shadow a fixed value-cell field fall back), and totals,
+/// nested column headers, markup and tree fields are part of the typed builder.
 fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
     if let Some(sparklines) = sparklines {
         if !sparkline_options_supported(sparklines) {
@@ -9895,6 +9892,19 @@ mod pivot_forms_tests {
         measure_names_only["visualization"]["placeholders"][0]["items"] =
             json!([{"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}]);
         assert_eq!(supports(&measure_names_only), Ok(()));
+    }
+
+    #[test]
+    fn measure_names_in_measures_placeholder_stays_on_the_fallback() {
+        // `build_request` sends the measures placeholder by field id, so a pseudo
+        // `Measure Names` item there is not a request shape the pivot builder ports:
+        // `supports` rejects it and the pipeline keeps the flat-table fallback.
+        let mut shared = totals_shared();
+        shared["visualization"]["placeholders"][2]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}));
+        assert!(supports(&shared).is_err());
     }
 
     #[test]
