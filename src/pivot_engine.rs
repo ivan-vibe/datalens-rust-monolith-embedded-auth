@@ -4949,12 +4949,6 @@ fn simple_view_eligible_typed(
             dl_api::dto::PivotRole::Annotation => return false,
         }
     }
-    for column in &response.pivot_data.columns_with_info {
-        // The fast path builds flat headers only; nested heads are the legacy job.
-        if column.cells.len() > 1 {
-            return false;
-        }
-    }
     true
 }
 
@@ -5110,6 +5104,300 @@ impl<'a> TypedSimpleContext<'a> {
         let field = self.legend_fields.get(&cell.1).copied()?;
         Some((&cell.0, field))
     }
+}
+
+/// One column-header item of the nested head mapping (the legacy `HeadItem`): the first
+/// cell of the level (value, legend, pivot item id), the column's header info and the
+/// recursively grouped children.
+struct TypedHeadItem<'a> {
+    cell: &'a dl_api::dto::PivotCell,
+    column_sort_meta: &'a dl_api::dto::PivotHeaderInfo,
+    sub: Vec<TypedHeadItem<'a>>,
+}
+
+/// The legacy key text (`js_string` of the header triple) for one cell.
+fn typed_head_cell_key(cell: &dl_api::dto::PivotCell) -> String {
+    serde_json::to_string(&(&cell.0, cell.1, cell.2)).unwrap_or_default()
+}
+
+/// `map_columns_to_head_cell_data` over the typed `columns_with_info`: group equal
+/// adjacent header cells level by level and build the nested head item tree.
+fn typed_map_columns_to_head<'a>(
+    columns: &'a [dl_api::dto::PivotHeaderWithInfo],
+) -> Vec<TypedHeadItem<'a>> {
+    fn map_level<'a>(
+        columns: &[(&'a [dl_api::dto::PivotCellVector], &'a dl_api::dto::PivotHeaderInfo)],
+        index: usize,
+        map: &mut Vec<TypedHeadItem<'a>>,
+    ) {
+        let mut unique_headers: Vec<String> = Vec::new();
+        let mut temp: Vec<(
+            String,
+            &'a dl_api::dto::PivotCell,
+            &'a dl_api::dto::PivotHeaderInfo,
+            Vec<bool>,
+        )> = Vec::new();
+        for (row_index, (levels, meta)) in columns.iter().enumerate() {
+            let Some(level) = levels.get(index) else {
+                continue;
+            };
+            let Some(cell_data) = level.as_ref() else {
+                continue;
+            };
+            let Some(first) = cell_data.first() else {
+                continue;
+            };
+            let previous_cell = if row_index > 0 {
+                columns[row_index - 1]
+                    .0
+                    .get(index)
+                    .and_then(|level| level.as_ref())
+                    .and_then(|cells| cells.first())
+            } else {
+                None
+            };
+            let mut key = format!("_{}__{}", typed_head_cell_key(first), index);
+            let existing = temp.iter().position(|(existing_key, ..)| *existing_key == key);
+            if existing.is_some() && (levels.len() == 1 || previous_cell != Some(first)) {
+                key = format!("{key}_{row_index}");
+            } else if existing.is_some() && previous_cell == Some(first) {
+                if let Some(last) = unique_headers.last() {
+                    key = last.clone();
+                }
+            }
+            if let Some(position) = temp
+                .iter()
+                .position(|(existing_key, ..)| *existing_key == key)
+            {
+                temp[position].3[row_index] = true;
+            } else {
+                let mut indexes = vec![false; columns.len()];
+                indexes[row_index] = true;
+                temp.push((key.clone(), first, meta, indexes));
+            }
+            unique_headers.push(key);
+        }
+        for (_key, cell, meta, indexes) in temp {
+            let sub_columns: Vec<(
+                &'a [dl_api::dto::PivotCellVector],
+                &'a dl_api::dto::PivotHeaderInfo,
+            )> = columns
+                .iter()
+                .zip(indexes.iter())
+                .filter(|(_, selected)| **selected)
+                .map(|(entry, _)| *entry)
+                .collect();
+            let mut sub = Vec::new();
+            if sub_columns
+                .iter()
+                .any(|(levels, _)| levels.len() > index + 1)
+            {
+                map_level(&sub_columns, index + 1, &mut sub);
+            }
+            map.push(TypedHeadItem {
+                cell,
+                column_sort_meta: meta,
+                sub,
+            });
+        }
+    }
+
+    let entries: Vec<(
+        &'a [dl_api::dto::PivotCellVector],
+        &'a dl_api::dto::PivotHeaderInfo,
+    )> = columns
+        .iter()
+        .map(|column| (column.cells.as_slice(), &column.header_info))
+        .collect();
+    let mut map = Vec::new();
+    if !entries.is_empty() {
+        map_level(&entries, 0, &mut map);
+    }
+    map
+}
+
+struct TypedHeadSort<'a> {
+    measure_guid: &'a str,
+    is_sort_by_column_allowed: bool,
+    field_order: Vec<Cow<'a, str>>,
+}
+
+/// `map_head_data_to_head` + `generated_head_cell` over the typed head tree: builds one
+/// level of column-head cells (recursing into `sub`) with the same ids, sort metadata,
+/// formatting, widths and totals flags as the legacy builder.
+#[allow(clippy::too_many_arguments)]
+fn typed_build_head_level<'a>(
+    ctx: &TypedSimpleContext<'a>,
+    data: &[TypedHeadItem<'a>],
+    measures: &'a [Value],
+    formats: &mut HashMap<usize, Value>,
+    sort: &TypedHeadSort<'a>,
+    is_sort_by_column_allowed: bool,
+    is_totals_enabled: bool,
+    is_total_sub_header: bool,
+    structure: &[dl_api::dto::PivotItem],
+    cell_id: &mut i64,
+    path_prefix: &[&'a Value],
+) -> Result<Vec<HeadCell<'a>>, String> {
+    let mut head: Vec<HeadCell<'a>> = Vec::with_capacity(data.len());
+    let mut measure_guid: &'a str = sort.measure_guid;
+    for (index, head_item) in data.iter().enumerate() {
+        let cell = head_item.cell;
+        let value = &cell.0;
+        let legend_item_id = cell.1;
+        let field = ctx.legend_fields.get(&legend_item_id).copied();
+        let is_measure = field.map(|field| field.item_type.as_str()) == Some("measure_name");
+        let is_measure_name_item =
+            field.map(|field| field.id.as_str()) == Some(MEASURE_NAME_PSEUDO_ID);
+        let field_guid: Cow<'a, str> = if is_measure {
+            Cow::Owned(
+                js_string(value)
+                    .trim_start_matches("title-")
+                    .to_string(),
+            )
+        } else {
+            Cow::Borrowed(field.map(|field| field.id.as_str()).unwrap_or(""))
+        };
+        let mut dataset_field = ctx.field_dict_get(&field_guid);
+        // `table-head-generator.ts:492-505`: total cells are placeholders; their field is
+        // resolved through the pivot structure item (`legend_item_ids`).
+        let is_total_header = is_total_sub_header
+            || (is_totals_enabled
+                && field.map(|field| field.item_type == "placeholder").unwrap_or(false));
+        if is_total_header && dataset_field.is_none() {
+            if let Some(item) = structure
+                .iter()
+                .find(|item| item.pivot_item_id == cell.2)
+            {
+                for legend in &item.legend_item_ids {
+                    let resolved = ctx
+                        .legend_fields
+                        .get(legend)
+                        .and_then(|field| ctx.field_dict_get(field.id.as_str()));
+                    if let Some(resolved) = resolved {
+                        dataset_field = Some(resolved);
+                        break;
+                    }
+                }
+            }
+        }
+        let measures_for_item: &'a [Value] = if is_measure {
+            measures.get(index..).unwrap_or(&[])
+        } else {
+            measures
+        };
+        let field_order_item: Cow<'a, str> =
+            if dataset_field.map(|field| field.is_measure()).unwrap_or(false) {
+                if let Some(dataset_field) = dataset_field {
+                    measure_guid = dataset_field.id().unwrap_or("");
+                }
+                Cow::Borrowed("measure_name")
+            } else {
+                Cow::Borrowed(dataset_field.and_then(|field| field.id()).unwrap_or(""))
+            };
+        let id = match dataset_field.and_then(|field| field.id()) {
+            Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
+            None => Cow::Owned(format!("fieldId=__index={cell_id}")),
+        };
+        *cell_id += 1;
+        let mut result = ColumnHead {
+            id,
+            sortable: true,
+            name: CellValue::Raw(value),
+            custom: None,
+            cell_type: None,
+            width: None,
+            formatted_name: None,
+            sub: Vec::new(),
+            css: if is_total_header {
+                CellCss::Totals
+            } else {
+                CellCss::Empty
+            },
+            is_total_cell: is_total_header,
+        };
+        if !head_item.sub.is_empty() {
+            let nested_sort = TypedHeadSort {
+                measure_guid: sort.measure_guid,
+                is_sort_by_column_allowed: sort.is_sort_by_column_allowed,
+                field_order: sort
+                    .field_order
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(field_order_item.clone()))
+                    .collect(),
+            };
+            let mut nested_prefix: Vec<&'a Value> = path_prefix.to_vec();
+            nested_prefix.push(value);
+            result.sub = typed_build_head_level(
+                ctx,
+                &head_item.sub,
+                measures_for_item,
+                formats,
+                &nested_sort,
+                is_sort_by_column_allowed,
+                is_totals_enabled,
+                is_total_header,
+                structure,
+                cell_id,
+                &nested_prefix,
+            )?;
+        } else if is_sort_by_column_allowed {
+            let mut field_order = sort.field_order.clone();
+            field_order.push(field_order_item.clone());
+            let mut sort_path: Vec<&'a Value> = path_prefix.to_vec();
+            sort_path.push(value);
+            result.custom = Some(typed_sort_meta(
+                head_item.column_sort_meta,
+                sort_path,
+                measure_guid,
+                field_order,
+            ));
+        }
+        result.cell_type = measures_for_item.first().and_then(cell_type_for_field);
+        if let Some(dataset_field) = dataset_field {
+            let column_settings_key = if is_measure_name_item {
+                field.map(|field| field.title.as_str()).unwrap_or("")
+            } else {
+                field_guid.as_ref()
+            };
+            let column_settings = ctx
+                .field_dict_get(column_settings_key)
+                .and_then(|field| field.item.get("columnSettings"))
+                .and_then(|settings| settings.get("column"));
+            result.width = column_width_value(column_settings);
+            if is_measure_name_item {
+                let fake_title = dataset_field
+                    .item
+                    .get("fakeTitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                result.name = CellValue::Str(Cow::Owned(if fake_title.is_empty() {
+                    js_string(value)
+                } else {
+                    fake_title.to_string()
+                }));
+            } else if value.is_null() {
+                result.formatted_name = Some(js_string(value));
+                result.sortable = false;
+            } else if dataset_field.is_number() {
+                let number = number_value(value).unwrap_or(0.0);
+                result.formatted_name = Some(simple_format_number(
+                    formats,
+                    dataset_field,
+                    number,
+                )?);
+            } else if dataset_field.is_date() {
+                result.name = CellValue::Str(Cow::Owned(format_date_value(
+                    dataset_field.data_type,
+                    value,
+                    dataset_field.item.get("format").and_then(Value::as_str),
+                )?));
+            }
+        }
+        head.push(HeadCell::Column(result));
+    }
+    Ok(head)
 }
 
 struct TypedSimpleViewBuilder<'a> {
@@ -5401,125 +5689,26 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             row_headers_length
         };
 
-        let mut head: Vec<HeadCell<'a>> = Vec::new();
-        let mut measure_guid: &'a str = "";
-        for column in columns {
-            let Some(level) = column.cells.first() else {
-                continue;
-            };
-            let Some(cell_data) = level.as_ref() else {
-                continue;
-            };
-            let Some(first_cell) = cell_data.first() else {
-                continue;
-            };
-            let value = &first_cell.0;
-            let legend = first_cell.1;
-            let field = ctx.legend_fields.get(&legend).copied();
-            let is_measure_name_item =
-                field.map(|field| field.id.as_str()) == Some(MEASURE_NAME_PSEUDO_ID);
-            let is_measure_name_column =
-                field.map(|field| field.item_type.as_str()) == Some("measure_name");
-            let field_guid: Cow<'a, str> = if is_measure_name_column {
-                Cow::Owned(
-                    js_string(value)
-                        .trim_start_matches("title-")
-                        .to_string(),
-                )
-            } else {
-                Cow::Borrowed(field.map(|field| field.id.as_str()).unwrap_or(""))
-            };
-            let dataset_field = ctx.field_dict_get(&field_guid);
-            let field_order_item: Cow<'a, str> =
-                if dataset_field.map(|field| field.is_measure()).unwrap_or(false) {
-                    if let Some(dataset_field) = dataset_field {
-                        measure_guid = dataset_field.id().unwrap_or("");
-                    }
-                    Cow::Borrowed("measure_name")
-                } else {
-                    Cow::Borrowed(dataset_field.and_then(|field| field.id()).unwrap_or(""))
-                };
-            let id = match dataset_field.and_then(|field| field.id()) {
-                Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
-                None => Cow::Owned(format!("fieldId=__index={cell_id}")),
-            };
-            cell_id += 1;
-
-            let custom = if is_sort_by_column_allowed {
-                Some(typed_sort_meta(
-                    &column.header_info,
-                    vec![value],
-                    measure_guid,
-                    vec![field_order_item.clone()],
-                ))
-            } else {
-                None
-            };
-
-            // `generated_head_cell` takes `measures.skip(index)` for a `Measure Names`
-            // column (the index is the position in the mapped column list), else the
-            // whole measures list — its first entry decides the header `type`.
-            let measures_for_item = if is_measure_name_column {
-                measures.get(head.len())
-            } else {
-                measures.first()
-            };
-            let measure_type = measures_for_item.and_then(cell_type_for_field);
-
-            let mut name = CellValue::Raw(value);
-            let mut formatted_name = None;
-            let mut sortable = true;
-            let mut width = None;
-            if let Some(dataset_field) = dataset_field {
-                let column_settings_key = if is_measure_name_item {
-                    field.map(|field| field.title.as_str()).unwrap_or("")
-                } else {
-                    field_guid.as_ref()
-                };
-                let column_settings = ctx
-                    .field_dict_get(column_settings_key)
-                    .and_then(|field| field.item.get("columnSettings"))
-                    .and_then(|settings| settings.get("column"));
-                width = column_width_value(column_settings);
-                if is_measure_name_item {
-                    let fake_title = dataset_field
-                        .item
-                        .get("fakeTitle")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    name = CellValue::Str(Cow::Owned(if fake_title.is_empty() {
-                        js_string(value)
-                    } else {
-                        fake_title.to_string()
-                    }));
-                } else if value.is_null() {
-                    formatted_name = Some(js_string(value));
-                    sortable = false;
-                } else if dataset_field.is_number() {
-                    let number = number_value(value).unwrap_or(0.0);
-                    formatted_name = Some(simple_format_number(
-                        &mut self.number_formats,
-                        dataset_field,
-                        number,
-                    )?);
-                } else if dataset_field.is_date() {
-                    name = CellValue::Str(Cow::Owned(format_date_value(
-                        dataset_field.data_type,
-                        value,
-                        dataset_field.item.get("format").and_then(Value::as_str),
-                    )?));
-                }
-            }
-            head.push(HeadCell::Column(ColumnHead {
-                id,
-                sortable,
-                name,
-                custom,
-                cell_type: measure_type,
-                width,
-                formatted_name,
-            }));
-        }
+        let mapped = typed_map_columns_to_head(columns);
+        let sort = TypedHeadSort {
+            measure_guid: "",
+            is_sort_by_column_allowed,
+            field_order: Vec::new(),
+        };
+        let is_totals_enabled = is_totals_enabled(shared);
+        let mut head = typed_build_head_level(
+            ctx,
+            &mapped,
+            measures,
+            &mut self.number_formats,
+            &sort,
+            is_sort_by_column_allowed,
+            is_totals_enabled,
+            false,
+            structure,
+            &mut cell_id,
+            &[],
+        )?;
 
         // Prepend the row-dimension placeholder cells (`lineHeaderLength`).
         let use_group = line_header_length > 1;
@@ -7312,6 +7501,123 @@ mod pivot_forms_tests {
             .expect("two measures behind Measure Names take the fast path");
         assert!(typed.is_view());
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
+    }
+
+    /// The chart config of a two-level column axis: `Channel` on the rows, `Region` and
+    /// `Year` as nested columns, one measure.
+    fn nested_columns_shared() -> Value {
+        json!({
+            "visualization": {
+                "id": "pivotTable",
+                "placeholders": [
+                    {"id": "pivot-table-columns", "items": [
+                        {"guid": "f_region", "title": "Region", "type": "DIMENSION", "data_type": "string"},
+                        {"guid": "f_year", "title": "Year", "type": "DIMENSION", "data_type": "integer"}
+                    ]},
+                    {"id": "rows", "items": [
+                        {"guid": "f_channel", "title": "Channel", "type": "DIMENSION", "data_type": "string"}
+                    ]},
+                    {"id": "measures", "items": [
+                        {"guid": "f_sales", "title": "Sales", "type": "MEASURE", "data_type": "integer"}
+                    ]}
+                ]
+            },
+            "datasetsIds": ["ds"],
+            "colors": [],
+            "extraSettings": {},
+            "datasetsPartialFields": [[]]
+        })
+    }
+
+    /// A real data-api answer with two column dimensions (`Region` -> `Year`), so the
+    /// typed head builder has to reproduce the nested `sub` tree of `generate_table_head`.
+    #[test]
+    fn nested_column_headers_typed_fast_path_matches_legacy() {
+        use dl_api::dto::{FieldsItem, PivotRequest, PivotRole};
+        use dl_api::testing::{demo_dataset, pivot_item, pivot_spec};
+        use dl_core::FieldRef;
+        use dl_query::Role;
+
+        let mut dataset = demo_dataset();
+        let mut channel = dataset.fields[0].clone();
+        channel.guid = "f_channel".to_string();
+        channel.title = "Channel".to_string();
+        dataset.fields.push(channel);
+
+        let request = PivotRequest {
+            fields: vec![
+                FieldsItem::new(FieldRef::id("f_channel"), Role::Row),
+                FieldsItem::new(FieldRef::id("f_region"), Role::Row),
+                FieldsItem::new(FieldRef::id("f_year"), Role::Row),
+                FieldsItem::new(FieldRef::id("f_sales"), Role::Measure),
+            ],
+            pivot: pivot_spec(vec![
+                pivot_item(vec![0], PivotRole::Row),
+                pivot_item(vec![1], PivotRole::Column),
+                pivot_item(vec![2], PivotRole::Column),
+                pivot_item(vec![3], PivotRole::Measure),
+            ]),
+            autofill_legend: true,
+            ..PivotRequest::default()
+        };
+        let service = dl_api::Service::new(
+            dl_api::executor::StaticExecutor::new(vec![
+                vec![
+                    Some("web".into()),
+                    Some("Europe".into()),
+                    Some("2020".into()),
+                    Some("42".into()),
+                ],
+                vec![
+                    Some("web".into()),
+                    Some("Europe".into()),
+                    Some("2021".into()),
+                    Some("43".into()),
+                ],
+                vec![
+                    Some("web".into()),
+                    Some("Asia".into()),
+                    Some("2021".into()),
+                    Some("7".into()),
+                ],
+                vec![
+                    Some("app".into()),
+                    Some("Europe".into()),
+                    Some("2020".into()),
+                    Some("10".into()),
+                ],
+                vec![
+                    Some("app".into()),
+                    Some("Asia".into()),
+                    Some("2021".into()),
+                    Some("5".into()),
+                ],
+            ]),
+            dl_query::Dialect::Postgres,
+        );
+        let typed = futures::executor::block_on(service.pivot(&dataset, &request))
+            .expect("nested columns pivot");
+        assert!(
+            typed
+                .pivot_data
+                .columns_with_info
+                .iter()
+                .any(|column| column.cells.len() > 1),
+            "expected nested columns in the response"
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let shared = nested_columns_shared();
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let head = legacy["head"].as_array().expect("head");
+        assert!(
+            head.iter().any(|cell| cell.get("sub").is_some()),
+            "legacy head must have a sub tree: {head:?}"
+        );
+        let data = build_data_view_typed(&shared, &typed, None)
+            .unwrap()
+            .expect("nested columns must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
     /// An autofilled `info` field of a markup/tree type does not reach the table and must

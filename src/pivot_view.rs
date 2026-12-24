@@ -64,21 +64,30 @@ fn serialize_json_number<S: Serializer>(value: f64, serializer: S) -> Result<S::
     serializer.serialize_f64(value)
 }
 
-/// The `css` object of a fast-path cell (`{}` or the inline-sort pointer).
+/// The `css` object of a fast-path cell: `{}`, the inline-sort pointer or the totals style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellCss {
     Empty,
     Cursor,
+    Totals,
 }
+
+/// `TABLE_TOTALS_BG` (`helpers/totals.ts`).
+const TABLE_TOTALS_BG: &str = "var(--g-color-base-generic)";
 
 impl Serialize for CellCss {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(match self {
             Self::Empty => 0,
-            Self::Cursor => 1,
+            Self::Cursor | Self::Totals => 2,
         }))?;
-        if matches!(self, Self::Cursor) {
-            map.serialize_entry("cursor", "pointer")?;
+        match self {
+            Self::Empty => {}
+            Self::Cursor => map.serialize_entry("cursor", "pointer")?,
+            Self::Totals => {
+                map.serialize_entry("background-color", TABLE_TOTALS_BG)?;
+                map.serialize_entry("font-weight", &500)?;
+            }
         }
         map.end()
     }
@@ -387,6 +396,10 @@ pub struct ColumnHead<'a> {
     pub cell_type: Option<&'static str>,
     pub width: Option<String>,
     pub formatted_name: Option<String>,
+    /// Nested column groups (`map_head_data_to_head` recursion): serialized as `sub`.
+    pub sub: Vec<HeadCell<'a>>,
+    pub css: CellCss,
+    pub is_total_cell: bool,
 }
 
 impl Serialize for ColumnHead<'_> {
@@ -399,8 +412,11 @@ impl Serialize for ColumnHead<'_> {
         if let Some(custom) = &self.custom {
             map.serialize_entry("custom", custom)?;
         }
-        map.serialize_entry("css", &CellCss::Empty)?;
-        map.serialize_entry("isTotalCell", &false)?;
+        if !self.sub.is_empty() {
+            map.serialize_entry("sub", &self.sub)?;
+        }
+        map.serialize_entry("css", &self.css)?;
+        map.serialize_entry("isTotalCell", &self.is_total_cell)?;
         if let Some(cell_type) = self.cell_type {
             map.serialize_entry("type", cell_type)?;
         }
