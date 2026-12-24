@@ -7341,6 +7341,120 @@ mod pivot_forms_tests {
         );
     }
 
+    /// A 200 x 24 two-level nested-column pivot (four top groups x six year columns) for
+    /// the DB-free nested-columns benchmark.
+    fn large_nested_columns_response() -> Value {
+        let columns: Vec<Value> = (0..24)
+            .map(|column| {
+                json!({
+                    "cells": [
+                        [[format!("region-{}", column / 6), 0, 1]],
+                        [[format!("year-{column}"), 1, 2]]
+                    ],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}
+                })
+            })
+            .collect();
+        let rows: Vec<Value> = (0..200)
+            .map(|row| {
+                let values: Vec<Value> = (0..24)
+                    .map(|column| json!([[format!("{}", row * 24 + column), 3, 3]]))
+                    .collect();
+                json!({
+                    "header_with_info": {
+                        "cells": [[[format!("row-{row}"), 2, 0]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}
+                    },
+                    "values": values
+                })
+            })
+            .collect();
+        json!({
+            "fields": [
+                {"legend_item_id": 0, "id": "f_region", "title": "Region", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 1, "id": "f_year", "title": "Year", "data_type": "integer",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 2, "id": "f_channel", "title": "Channel", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 3, "id": "f_sales", "title": "Sales", "data_type": "integer",
+                 "field_type": "MEASURE", "item_type": "field", "role_spec": {"role": "measure"}}
+            ],
+            "pivot": {"structure": [
+                {"pivot_item_id": 0, "legend_item_ids": [2],
+                 "role_spec": {"role": "pivot_row", "direction": "asc"}, "title": "Channel"},
+                {"pivot_item_id": 1, "legend_item_ids": [0],
+                 "role_spec": {"role": "pivot_column", "direction": "asc"}, "title": "Region"},
+                {"pivot_item_id": 2, "legend_item_ids": [1],
+                 "role_spec": {"role": "pivot_column", "direction": "asc"}, "title": "Year"},
+                {"pivot_item_id": 3, "legend_item_ids": [3],
+                 "role_spec": {"role": "pivot_measure"}, "title": "Sales"}
+            ]},
+            "pivot_data": {
+                "columns_with_info": columns,
+                "row_dimension_headers": [[["Channel", 2, 0]]],
+                "rows": rows
+            },
+            "blocks": [],
+            "notifications": [],
+            "data_export": {
+                "background": {"allowed": false, "reason": null},
+                "basic": {"allowed": true, "reason": null}
+            }
+        })
+    }
+
+    /// DB-free benchmark of a 200 x 24 two-level nested-columns pivot: legacy `build_data`
+    /// vs the typed fast path (the fixture is parsed like a bench-mock canned value). Run:
+    /// `cargo test --release pivot -- --include-ignored --nocapture measure_nested_columns_fast_path`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_nested_columns_fast_path() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let shared = nested_columns_shared();
+        let response = large_nested_columns_response();
+        let typed = typed_fixture(&response);
+        let iterations = 20;
+        let legacy = || {
+            let start = Instant::now();
+            let value = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+            let bytes = serde_json::to_vec(&value).unwrap();
+            (start.elapsed(), bytes.len(), bytes)
+        };
+        let typed_run = || {
+            let start = Instant::now();
+            let value = build_data_view_typed(&shared, &typed, None, "ru")
+                .unwrap()
+                .expect("nested-columns typed fast path");
+            assert!(value.is_view());
+            let bytes = serde_json::to_vec(&value).unwrap();
+            (start.elapsed(), bytes.len(), bytes)
+        };
+        let (_, legacy_len, legacy_bytes) = legacy();
+        let (_, typed_len, typed_bytes) = typed_run();
+        assert_eq!(legacy_len, typed_len);
+        let legacy_value: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        let typed_value: Value = serde_json::from_slice(&typed_bytes).unwrap();
+        assert_eq!(legacy_value, typed_value, "nested-columns typed vs legacy parity");
+        let mut legacy_time = Duration::ZERO;
+        let mut typed_time = Duration::ZERO;
+        for _ in 0..iterations {
+            let (elapsed, _, bytes) = legacy();
+            black_box(bytes);
+            legacy_time += elapsed;
+            let (elapsed, _, bytes) = typed_run();
+            black_box(bytes);
+            typed_time += elapsed;
+        }
+        let legacy_ms = legacy_time.as_secs_f64() * 1000.0 / iterations as f64;
+        let typed_ms = typed_time.as_secs_f64() * 1000.0 / iterations as f64;
+        println!(
+            "nested-columns pivot 200x24 (2 levels): legacy {legacy_ms:.3} ms, typed {typed_ms:.3} ms ({:.2}x)",
+            legacy_ms / typed_ms
+        );
+    }
+
     /// Multiple row dimensions with number/date header cells: the row-header metadata,
     /// formatted values and the sort `path`/`fieldOrder` accumulate across headers.
     fn multi_dim_shared() -> Value {
