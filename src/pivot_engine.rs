@@ -4751,34 +4751,21 @@ impl Serialize for PivotData<'_> {
     }
 }
 
-/// The shared-config half of the fast-path gate: no hierarchies; colors
-/// (`colors`/`colorsConfig`, the `color` annotation) and the field `barsSettings` /
-/// `backgroundSettings` annotations are modeled by the typed builder.
-/// `colorsConfig.nullMode == "as-0"` still falls back (it styles hole cells the view
-/// does not model). `Measure Names` and `Measure Values` pseudo placeholders are allowed
-/// (the backend answers them with a `measure_name` legend; `Measure Values` only in the
-/// rows placeholder). Sparkline overlays are modeled by the view (`sparkline_overlay`;
-/// only option keys that would shadow a fixed value-cell field fall back), and totals,
-/// nested column headers, markup and tree fields are part of the typed builder.
+/// The shared-config half of the fast-path gate: no hierarchies on the raw config (the
+/// pipeline expands them to the current drill level before calling the typed builder);
+/// colors (`colors`/`colorsConfig`, including `nullMode: "as-0"` hole styling, and the
+/// `color` annotation) and the field `barsSettings` / `backgroundSettings` annotations
+/// are modeled by the typed builder. `Measure Names` and `Measure Values` pseudo
+/// placeholders are allowed (the backend answers them with a `measure_name` legend;
+/// `Measure Values` only in the rows placeholder). Sparkline overlays are modeled by the
+/// view (`sparkline_overlay`; only option keys that would shadow a fixed value-cell field
+/// fall back), and totals, nested column headers, markup and tree fields are part of the
+/// typed builder.
 fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
     if let Some(sparklines) = sparklines {
         if !sparkline_options_supported(sparklines) {
             return false;
         }
-    }
-    // Colors are modeled (field background + colors gradient). `nullMode: "as-0"` would
-    // also style hole cells, which the typed view does not model yet.
-    if shared
-        .get("colors")
-        .and_then(Value::as_array)
-        .map(|colors| !colors.is_empty())
-        .unwrap_or(false)
-        && shared
-            .pointer("/colorsConfig/nullMode")
-            .and_then(Value::as_str)
-            == Some("as-0")
-    {
-        return false;
     }
     if shared_has_hierarchy(shared) {
         return false;
@@ -4833,6 +4820,16 @@ fn shared_has_hierarchy(shared: &Value) -> bool {
             .map(|items| any_hierarchy(items))
             .unwrap_or(false)
     })
+}
+
+/// `preprocess_hierarchies` for the typed fast path: when the shared config carries a
+/// hierarchy placeholder, returns the config expanded to the current drill level (the
+/// data-api response was requested for that level's field). The caller must keep the
+/// returned `Value` alive for the built view — [`build_data_view_typed`] borrows it —
+/// while the legacy fallback keeps using the raw shared config and `params`.
+/// `None` when there is no hierarchy to expand.
+pub fn expand_hierarchies_for_typed(shared: &Value, params: &Value) -> Option<Value> {
+    shared_has_hierarchy(shared).then(|| preprocess_hierarchies(shared, params).0)
 }
 
 /// A placeholder field plus the `data_type`/`title` the data-api legend actualized it
@@ -5023,14 +5020,10 @@ fn simple_view_eligible_typed(
                     }
                 }
             }
-            dl_api::dto::PivotRole::Annotation => {
-                if !matches!(
-                    item.role_spec.annotation_type.as_deref(),
-                    Some("color") | Some("background-color")
-                ) {
-                    return false;
-                }
-            }
+            // The legacy cell builder only reads the `color` and `background-color`
+            // annotation values (`get_annotation`); any other annotation type (`text`,
+            // `icon`, ...) is inert there and stays inert here, so none is gated out.
+            dl_api::dto::PivotRole::Annotation => {}
         }
     }
     true
@@ -5590,7 +5583,9 @@ fn typed_row_cell_is_total(cell: &RowCell<'_>) -> bool {
 
 fn typed_row_cell_value(cell: &RowCell<'_>) -> Value {
     match cell {
-        RowCell::Empty | RowCell::EmptyTotals => Value::String(String::new()),
+        RowCell::Empty | RowCell::EmptyTotals | RowCell::EmptyColored { .. } => {
+            Value::String(String::new())
+        }
         RowCell::Header(cell) => typed_cell_value_to_json(&cell.value),
         RowCell::Value(cell) => typed_cell_value_to_json(&cell.value),
     }
@@ -6115,6 +6110,24 @@ fn typed_colorize_rows_by_color_field(
             let Some(color_value) = color_value else {
                 continue;
             };
+            // `nullMode: "as-0"` reaches hole cells as well: legacy leaves their
+            // `{"value": ""}` body and only adds the colorized css.
+            let hole_css = match &row.cells[cell_index] {
+                RowCell::Empty => Some(Map::new()),
+                RowCell::EmptyTotals => Some(CellCss::Totals.to_map()),
+                _ => None,
+            };
+            if let Some(mut css) = hole_css {
+                let Some(background) = gradient_background(color_value, &colors_config, (min, max))
+                else {
+                    continue;
+                };
+                css.insert("backgroundColor".to_string(), json!(background));
+                css.insert("color".to_string(), json!("#FFF"));
+                css.insert("value".to_string(), json_number(color_value));
+                row.cells[cell_index] = RowCell::EmptyColored { css: Box::new(css) };
+                continue;
+            }
             let RowCell::Value(cell) = &mut row.cells[cell_index] else {
                 continue;
             };
@@ -6487,19 +6500,17 @@ impl<'a> TypedSimpleViewBuilder<'a> {
 
         // Colors: the two overlays `generate_table_rows` applies before it returns
         // (field background palette first, then the chart-wide color gradient).
-        // Field backgrounds can resolve without annotations (`Measure Names` as
-        // `colorFieldGuid` paints from the measure name), so the background pass always
-        // runs (it early-returns when there are no backgrounds); the gradient pass
-        // still needs at least one annotation.
+        // Both run unconditionally like legacy: field backgrounds can resolve without
+        // annotations (`Measure Names` as `colorFieldGuid` paints from the measure name),
+        // and `nullMode: "as-0"` paints hole cells even when no `color` annotation is
+        // present. Each pass early-returns when it has nothing to do.
+        let colors = shared
+            .get("colors")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         typed_colorize_rows_by_field_background(ctx, &mut rows, rows_data, &annotations);
-        if !annotations.is_empty() {
-            let colors = shared
-                .get("colors")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            typed_colorize_rows_by_color_field(shared, &mut rows, rows_data, &annotations, colors);
-        }
+        typed_colorize_rows_by_color_field(shared, &mut rows, rows_data, &annotations, colors);
 
         // ---- head ---------------------------------------------------------------
         // `generate_table_head` numbers its cells independently of the row counter.
@@ -9183,10 +9194,10 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
-    /// When the typed fast path does not apply (colors), the caller materializes the
-    /// Value body and the legacy builder still answers.
+    /// `colorsConfig.nullMode: "as-0"` on a real data-api answer: value and hole cells
+    /// get the gradient background, and the typed view must equal legacy `build_data`.
     #[test]
-    fn typed_input_fallback_materializes_the_value_body() {
+    fn typed_input_color_null_mode_as_zero_real_response_matches_legacy() {
         use dl_api::testing::demo_dataset;
 
         let request = simple_pivot_request(&["f_sales"]);
@@ -9200,16 +9211,17 @@ mod pivot_forms_tests {
         );
         let value_body = serde_json::to_value(&typed).expect("value body");
 
-        // Colors are typed now; `colorsConfig.nullMode: "as-0"` (hole cells get a
-        // background too) is the shape the typed view does not model: gate rejects.
+        // `colorsConfig.nullMode: "as-0"` (value and hole cells get a background too) is
+        // modeled by the typed view: this real data-api answer must take the fast path
+        // and serialize exactly like `build_data`.
         let mut colored = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
         colored["colors"] = json!([{"guid": "f_region", "title": "Region"}]);
         colored["colorsConfig"] = json!({"nullMode": "as-0"});
-        assert!(build_data_view_typed(&colored, &typed, None, "ru")
+        let legacy = build_data(&colored, &json!({}), &value_body, "ru", None).unwrap();
+        let typed_view = build_data_view_typed(&colored, &typed, None, "ru")
             .unwrap()
-            .is_none());
-        build_data(&colored, &json!({}), &value_body, "ru", None).expect("legacy fallback");
-
+            .expect("nullMode as-0 now takes the typed fast path");
+        assert_eq!(serde_json::to_value(&typed_view).unwrap(), legacy);
     }
 
     fn sparkline_options(kind: &str) -> Map<String, Value> {
@@ -9736,10 +9748,11 @@ mod pivot_forms_tests {
         );
     }
 
-    /// `colorsConfig.nullMode: "as-0"` would also style hole cells (empty `{"value": ""}`),
-    /// which the typed view does not model: the gate keeps this shape on the fallback.
+    /// `colorsConfig.nullMode: "as-0"` also styles hole cells (`{"value": ""}`) with the
+    /// gradient. The typed view models colored holes (with and without a `color`
+    /// annotation) and must equal the legacy Value.
     #[test]
-    fn fast_path_falls_back_for_color_null_mode_as_zero() {
+    fn color_null_mode_as_zero_typed_fast_path_matches_legacy() {
         let mut shared = settings_shared(measure_with(None, None));
         shared["colors"] = json!([{
             "guid": "cf", "title": "cf", "type": "MEASURE", "data_type": "float"
@@ -9747,24 +9760,82 @@ mod pivot_forms_tests {
         shared["colorsConfig"] = json!({
             "gradientMode": "2-point", "gradientPalette": "blue", "nullMode": "as-0"
         });
+        let rows = json!([
+            {"header_with_info": {
+                "cells": [[["a", 0, 0]]],
+                "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+             "values": [null, [["0", 2, 5]], [["10", 1, 1], ["7", 2, 5]]]},
+            {"header_with_info": {
+                "cells": [[["b", 0, 0]]],
+                "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+             "values": [[["20", 1, 1], ["10", 2, 5]], null, [["-5", 1, 1]]]}
+        ]);
         let response = settings_response(
-            json!([
-                {"header_with_info": {
-                    "cells": [[["a", 0, 0]]],
-                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
-                 "values": [[["10", 1, 1], ["0", 2, 5]]]},
-                {"header_with_info": {
-                    "cells": [[["b", 0, 0]]],
-                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
-                 "values": [[["20", 1, 1], ["10", 2, 5]]]}
-            ]),
+            rows.clone(),
             settings_fields(),
             settings_structure(Some(json!({
                 "pivot_item_id": 5, "legend_item_ids": [2],
                 "role_spec": {"role": "pivot_annotation", "annotation_type": "color"}
             }))),
         );
-        assert_typed_legacy_fallback(&shared, &response, "ru");
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        assert!(
+            legacy["rows"][0]["cells"][1]["css"]["backgroundColor"].is_string(),
+            "legacy must paint the nil hole: {}",
+            legacy["rows"][0]["cells"][1]
+        );
+        assert_fast_path_matches_legacy(&shared, &json!({}), &response, "ru");
+
+        // `as-0` paints every value/hole cell even without a `color` annotation: the
+        // colorizer must not be skipped just because `annotations` is empty.
+        let no_annotation = settings_response(rows, settings_fields(), settings_structure(None));
+        let legacy = build_data(&shared, &json!({}), &no_annotation, "ru", None).unwrap();
+        assert!(
+            legacy["rows"][0]["cells"][1]["css"]["backgroundColor"].is_string(),
+            "legacy must paint holes without annotations: {}",
+            legacy["rows"][0]["cells"][1]
+        );
+        assert_fast_path_matches_legacy(&shared, &json!({}), &no_annotation, "ru");
+    }
+
+    /// The legacy cell builder only reads `color`/`background-color` annotations
+    /// (`get_annotation`); other real types (`text`, `icon`) are inert there. The typed
+    /// fast path must accept and ignore them identically.
+    #[test]
+    fn other_annotation_types_typed_fast_path_matches_legacy() {
+        for annotation_type in ["text", "icon"] {
+            let shared = settings_shared(measure_with(None, None));
+            let response = settings_response(
+                json!([
+                    {"header_with_info": {
+                        "cells": [[["a", 0, 0]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                     "values": [[["10", 1, 1], ["hello", 2, 5]]]},
+                    {"header_with_info": {
+                        "cells": [[["b", 0, 0]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                     "values": [[["20", 1, 1], ["icon-name", 2, 5]]]}
+                ]),
+                settings_fields(),
+                settings_structure(Some(json!({
+                    "pivot_item_id": 5, "legend_item_ids": [2],
+                    "role_spec": {"role": "pivot_annotation", "annotation_type": annotation_type}
+                }))),
+            );
+            let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+            let typed_response = typed_fixture(&response);
+            let typed = build_data_view_typed(&shared, &typed_response, None, "ru")
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("annotation type {annotation_type} must take the typed fast path")
+                });
+            assert!(typed.is_view());
+            assert_eq!(
+                serde_json::to_value(&typed).unwrap(),
+                legacy,
+                "annotation type {annotation_type}"
+            );
+        }
     }
 
     /// The typed envelope has the same members and values as the legacy `json!` envelope
@@ -10407,5 +10478,91 @@ mod pivot_forms_tests {
             .find(|field| field.get("legend_item_id").and_then(Value::as_i64) == Some(0))
             .unwrap();
         assert_eq!(annotation_field["ref"], json!({"type": "id", "id": "cat1"}));
+    }
+
+    /// The pivot response for a hierarchy column resolved to one level field.
+    fn drill_level_response(
+        field_id: &str,
+        field_title: &str,
+        data_type: &str,
+        columns: [&str; 2],
+    ) -> Value {
+        json!({
+            "fields": [
+                {"legend_item_id": 0, "id": field_id, "title": field_title,
+                 "data_type": data_type, "field_type": "DIMENSION", "item_type": "field",
+                 "role_spec": {"role": "row"}},
+                {"legend_item_id": 1, "id": "metric", "title": "metric", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 2, "id": "m1", "title": "Orders", "data_type": "integer",
+                 "field_type": "MEASURE", "item_type": "field", "role_spec": {"role": "measure"}}
+            ],
+            "pivot": {"structure": [
+                {"pivot_item_id": 0, "legend_item_ids": [0],
+                 "role_spec": {"role": "pivot_column", "direction": "asc"}, "title": field_title},
+                {"pivot_item_id": 1, "legend_item_ids": [1],
+                 "role_spec": {"role": "pivot_row", "direction": "asc"}, "title": "metric"},
+                {"pivot_item_id": 2, "legend_item_ids": [2],
+                 "role_spec": {"role": "pivot_measure"}, "title": "Orders"}
+            ]},
+            "pivot_data": {
+                "columns_with_info": [
+                    {"cells": [[[columns[0], 0, 0]]],
+                     "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                    {"cells": [[[columns[1], 0, 0]]],
+                     "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}}
+                ],
+                "row_dimension_headers": [[["metric", 1, 1]]],
+                "rows": [
+                    {"header_with_info": {
+                        "cells": [[["a", 1, 1]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                     "values": [[["10", 2, 2]], [["20", 2, 2]]]},
+                    {"header_with_info": {
+                        "cells": [[["b", 1, 1]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                     "values": [[["30", 2, 2]], [["40", 2, 2]]]}
+                ]
+            },
+            "blocks": [],
+            "notifications": [],
+            "data_export": {
+                "background": {"allowed": false, "reason": null},
+                "basic": {"allowed": true, "reason": null}
+            }
+        })
+    }
+
+    /// Drill-down hierarchy columns: the data-api response answers for the hierarchy
+    /// field of the current `drillDownLevel` (`preprocess_hierarchies`). The pipeline
+    /// expands `shared` with `expand_hierarchies_for_typed` before the typed builder, so
+    /// the root (string) level and level 1 (date) must equal legacy `build_data`.
+    #[test]
+    fn hierarchy_drilldown_typed_fast_path_matches_legacy() {
+        let shared = drill_shared();
+        let cases = [
+            (
+                json!({}),
+                drill_level_response("cat1", "Level 1", "string", ["A", "B"]),
+            ),
+            (
+                json!({"drillDownLevel": ["1"], "drillDownFilters": ["A", ""]}),
+                drill_level_response("cat2", "Level 2", "date", ["2024-01-01", "2024-02-01"]),
+            ),
+        ];
+        for (params, response) in cases {
+            let legacy = build_data(&shared, &params, &response, "ru", None).unwrap();
+            // A caller that does not expand the hierarchy still gets the legacy fallback.
+            assert_typed_legacy_fallback(&shared, &response, "ru");
+            let expanded = expand_hierarchies_for_typed(&shared, &params)
+                .expect("drill_shared carries a hierarchy");
+            assert!(!shared_has_hierarchy(&expanded));
+            let typed_response = typed_fixture(&response);
+            let typed = build_data_view_typed(&expanded, &typed_response, None, "ru")
+                .unwrap()
+                .expect("hierarchy drill level must take the typed fast path");
+            assert!(typed.is_view());
+            assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
+        }
     }
 }
