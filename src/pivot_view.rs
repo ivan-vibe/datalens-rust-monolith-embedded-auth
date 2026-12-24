@@ -359,6 +359,11 @@ pub enum RowCell<'a> {
     Empty,
     /// A hole in a totals row/column: `{"value": "", "css": <totals style>}`.
     EmptyTotals,
+    /// A hole the `colorsConfig.nullMode: "as-0"` pass painted:
+    /// `{"value": "", "css": {...}}` (the totals style, when any, is part of `css`).
+    EmptyColored {
+        css: Box<serde_json::Map<String, Value>>,
+    },
     Header(HeaderCell<'a>),
     Value(ValueCell<'a>),
 }
@@ -375,6 +380,12 @@ impl Serialize for RowCell<'_> {
                 let mut map = serializer.serialize_map(Some(2))?;
                 map.serialize_entry("value", "")?;
                 map.serialize_entry("css", &CellCss::Totals)?;
+                map.end()
+            }
+            Self::EmptyColored { css } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("value", "")?;
+                map.serialize_entry("css", css)?;
                 map.end()
             }
             Self::Header(cell) => cell.serialize(serializer),

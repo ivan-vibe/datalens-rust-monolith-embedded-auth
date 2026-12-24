@@ -5281,6 +5281,13 @@ async fn run_rust_pivot(
         .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot params: {message}")))?;
     let shared = heal_chart_fields(shared, &dataset_fields);
     let shared = &shared;
+    // Hierarchy placeholders are expanded to the current drill level's field (as
+    // `build_data` does via `preprocess_hierarchies`): the data-api response was requested
+    // for that field, so the typed builder must see the same placeholder. The expanded
+    // config stays owned here because the built view borrows it; the legacy fallback keeps
+    // using the raw shared config and `params`.
+    let expanded_hierarchies = crate::pivot_engine::expand_hierarchies_for_typed(shared, &params);
+    let typed_shared: &Value = expanded_hierarchies.as_ref().unwrap_or(shared);
     let request_body =
         crate::pivot_engine::build_request(shared, &params, dataset, &revision, &dataset_fields)
             .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot request: {message}")))?;
@@ -5442,8 +5449,13 @@ async fn run_rust_pivot(
     let mut typed_meta: Option<Value> = None;
     let data = match &fetched {
         PivotFetched::Typed { body, .. } => {
-            match crate::pivot_engine::build_data_view_typed(shared, body, sparklines.as_ref(), lang)
-                .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?
+            match crate::pivot_engine::build_data_view_typed(
+                typed_shared,
+                body,
+                sparklines.as_ref(),
+                lang,
+            )
+            .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?
             {
                 Some(data) => {
                     typed_meta = Some(
