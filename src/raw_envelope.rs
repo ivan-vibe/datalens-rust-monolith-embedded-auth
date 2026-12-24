@@ -126,14 +126,40 @@ impl Envelope {
         Ok(())
     }
 
-    /// Close the object and return the response; the buffer is moved into the body (no copy).
-    pub fn finish(mut self) -> Result<Response, (StatusCode, String)> {
+    /// Close the object and return the raw response bytes (no copy).
+    pub fn finish_bytes(mut self) -> Vec<u8> {
         self.buffer.push(b'}');
+        self.buffer
+    }
+
+    /// Close the object and return the response; the buffer is moved into the body (no copy).
+    ///
+    /// Large bodies keep the old response policy: they are handed out as `256 KiB` chunks
+    /// of the same buffer (zero-copy slices) instead of one huge body.
+    pub fn finish(self) -> Result<Response, (StatusCode, String)> {
+        let bytes = Bytes::from(self.finish_bytes());
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(Bytes::from(self.buffer)))
+            .body(chunked_body(bytes))
             .expect("envelope response"))
     }
+}
+
+/// The chunked-body policy of the chart response path (the old `response_body` helper):
+/// bodies over 256 KiB are streamed as zero-copy slices of the one response buffer.
+pub fn chunked_body(bytes: Bytes) -> Body {
+    const CHUNK: usize = 256 * 1024;
+    if bytes.len() <= CHUNK {
+        return Body::from(bytes);
+    }
+    let mut chunks: Vec<Result<Bytes, std::io::Error>> = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let end = (offset + CHUNK).min(bytes.len());
+        chunks.push(Ok(bytes.slice(offset..end)));
+        offset = end;
+    }
+    Body::from_stream(tokio_stream::iter(chunks))
 }
 
 /// Serialize a complete `Value` response in one pass (`pivot` still returns a `Value` envelope).
@@ -193,5 +219,38 @@ fn hex(nibble: u8) -> u8 {
     match nibble {
         0..=9 => b'0' + nibble,
         _ => b'a' + (nibble - 10),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn chunked_body_keeps_the_bytes_for_small_and_large_bodies() {
+        let small = Bytes::from_static(br#"{"a":1}"#);
+        let collected = axum::body::to_bytes(chunked_body(small.clone()), usize::MAX)
+            .await
+            .expect("small body");
+        assert_eq!(collected, small);
+
+        // Larger than the 256 KiB chunk boundary: the body is streamed as slices of the
+        // same buffer and must still deliver every byte.
+        let large = Bytes::from(vec![b'x'; 256 * 1024 + 17]);
+        let collected = axum::body::to_bytes(chunked_body(large.clone()), usize::MAX)
+            .await
+            .expect("large body");
+        assert_eq!(collected.len(), large.len());
+        assert_eq!(collected, large);
+    }
+
+    #[tokio::test]
+    async fn finish_returns_the_closed_envelope_bytes() {
+        let mut envelope = Envelope::with_capacity(64);
+        envelope.member_str("key", "value").expect("member");
+        let bytes = envelope.finish_bytes();
+        assert_eq!(bytes, br#"{"key":"value"}"#);
+        let value: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(value, serde_json::json!({"key": "value"}));
     }
 }

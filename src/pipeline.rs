@@ -1094,19 +1094,7 @@ fn json_len(value: &Value) -> usize {
 /// and the client start receiving before the whole payload was handed over, and the peak copy
 /// per body is bounded. Small bodies keep the zero-copy `Body::from(Bytes)` path.
 fn response_body(buffer: bytes::BytesMut) -> axum::body::Body {
-    const CHUNK: usize = 256 * 1024;
-    let bytes = buffer.freeze();
-    if bytes.len() <= CHUNK {
-        return axum::body::Body::from(bytes);
-    }
-    let mut chunks: Vec<Result<bytes::Bytes, std::io::Error>> = Vec::new();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let end = (offset + CHUNK).min(bytes.len());
-        chunks.push(Ok(bytes.slice(offset..end)));
-        offset = end;
-    }
-    axum::body::Body::from_stream(tokio_stream::iter(chunks))
+    crate::raw_envelope::chunked_body(buffer.freeze())
 }
 
 /// v5.2 stage histograms. Samples are bounded; this is deliberately lightweight so it can

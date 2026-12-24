@@ -4595,9 +4595,15 @@ pub fn build_data_view<'a>(
 /// Whether the pivot response can be built as the typed simple view.
 ///
 /// Deliberately conservative: totals, annotations, bars/background settings, colors,
-/// sparklines, hierarchies, Measure Names/placeholder legends, markup and nested
-/// column headers keep the legacy builder. Only a plain pivot with flat column headers,
-/// `field` legends and no totals markers is eligible.
+/// sparklines, hierarchies, placeholder/total legends, markup/tree *used* fields and
+/// nested column headers keep the legacy builder.
+///
+/// A real `/pivot` answer always carries service pseudo items the fast path must skip:
+/// the `measure_name` / `dimension_name` legend items, the `pivot_info` `Dimension Names`
+/// structure item and the `measure_name` column the backend adds to a one-sided table
+/// (`patch_pivot_legend`). `autofill_legend=true` additionally appends every dataset
+/// field as an `info` legend item — only the legend ids a row/column/measure structure
+/// item actually references are checked for markup/tree types.
 fn simple_view_eligible(
     shared: &Value,
     response: &Value,
@@ -4615,14 +4621,82 @@ fn simple_view_eligible(
     let Some(structure) = structure_value.as_array() else {
         return false;
     };
-    let simple_roles = structure.iter().all(|item| {
-        matches!(
-            item.pointer("/role_spec/role").and_then(Value::as_str),
-            Some("pivot_row") | Some("pivot_column") | Some("pivot_measure")
-        )
-    });
-    if !simple_roles {
+    let Some(fields) = response.get("fields").and_then(Value::as_array) else {
         return false;
+    };
+    let fields_by_legend: HashMap<i64, &Value> = fields
+        .iter()
+        .filter_map(|field| {
+            let legend = field.get("legend_item_id").and_then(Value::as_i64)?;
+            Some((legend, field))
+        })
+        .collect();
+    for item in structure {
+        let Some(role) = item.pointer("/role_spec/role").and_then(Value::as_str) else {
+            return false;
+        };
+        let legend_ids = item
+            .get("legend_item_ids")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match role {
+            "pivot_row" | "pivot_column" | "pivot_measure" => {
+                // Only the legend ids of these items reach the cells. The legend also
+                // carries autofilled `info` fields (`autofill_legend=true`); their
+                // markup/tree types must not disqualify the simple table.
+                for legend_id in legend_ids {
+                    let Some(field) = legend_id
+                        .as_i64()
+                        .and_then(|id| fields_by_legend.get(&id))
+                        .copied()
+                    else {
+                        return false;
+                    };
+                    match field.get("item_type").and_then(Value::as_str) {
+                        // An ordinary field: the types the simple cell builder handles.
+                        Some("field") | None => {
+                            if field.pointer("/role_spec/role").and_then(Value::as_str)
+                                == Some("total")
+                            {
+                                return false;
+                            }
+                            let data_type = field
+                                .get("data_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if data_type == "markup" || is_tree_data_type(data_type) {
+                                return false;
+                            }
+                        }
+                        // `Measure Names` on the columns is the normal shape of a
+                        // one-sided pivot (the backend patches it in). On the rows it
+                        // is the legacy builder's job.
+                        Some("measure_name") if role == "pivot_column" => {}
+                        _ => return false,
+                    }
+                }
+            }
+            // `Dimension Names` (the row-dimension header placeholder) is an info item.
+            "pivot_info" => {
+                for legend_id in legend_ids {
+                    let Some(field) = legend_id
+                        .as_i64()
+                        .and_then(|id| fields_by_legend.get(&id))
+                        .copied()
+                    else {
+                        return false;
+                    };
+                    if !matches!(
+                        field.get("item_type").and_then(Value::as_str),
+                        Some("dimension_name") | Some("measure_name")
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
     }
     if shared
         .get("colors")
@@ -4647,37 +4721,9 @@ fn simple_view_eligible(
         {
             return false;
         }
-        if is_measure_name(item) || is_measure_value(item) {
-            return false;
-        }
-    }
-    let Some(fields) = response.get("fields").and_then(Value::as_array) else {
-        return false;
-    };
-    for field in fields {
-        let item_type = field
-            .get("item_type")
-            .and_then(Value::as_str)
-            .unwrap_or("field");
-        if item_type != "field"
-            || field.pointer("/role_spec/role").and_then(Value::as_str) == Some("total")
-            || field_id(field) == Some(MEASURE_NAME_PSEUDO_ID)
-        {
-            return false;
-        }
-        let data_type = field.get("data_type").and_then(Value::as_str).unwrap_or("");
-        if data_type == "markup" || is_tree_data_type(data_type) {
-            return false;
-        }
-        if field
-            .pointer("/barsSettings/enabled")
-            .and_then(Value::as_bool)
-            == Some(true)
-            || field
-                .pointer("/backgroundSettings/enabled")
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
+        // `Measure Names` in the chart placeholders is allowed (the backend answers it
+        // with a `measure_name` column); `Measure Values` is not ported.
+        if is_measure_value(item) {
             return false;
         }
     }
@@ -5200,7 +5246,6 @@ impl<'a> SimpleViewBuilder<'a> {
         // `generate_table_head` numbers its cells independently of the row counter.
         let mut cell_id: i64 = 0;
         let measures: &'a [Value] = placeholder_items_ref(shared, "measures");
-        let measure_type = measures.first().and_then(cell_type_for_field);
         let row_headers_length = rows_data
             .first()
             .and_then(|row| row.pointer("/header_with_info/cells"))
@@ -5246,15 +5291,28 @@ impl<'a> SimpleViewBuilder<'a> {
             let value = components.first().unwrap_or(&Value::Null);
             let legend = components.get(1).and_then(Value::as_i64).unwrap_or(-1);
             let field = ctx.field_by_legend(legend);
-            let is_measure = field
+            // `generated_head_cell` keys on the `id` of the `Measure Names` legend item
+            // (`__@measure_name__`); `map_head_data_to_head` branches on its `item_type`.
+            let is_measure_name_item = field
+                .and_then(|field| field.get("id"))
+                .and_then(Value::as_str)
+                == Some(MEASURE_NAME_PSEUDO_ID);
+            let is_measure_name_column = field
                 .and_then(|field| field.get("item_type"))
                 .and_then(Value::as_str)
                 == Some("measure_name");
-            if is_measure {
-                return Ok(None);
-            }
-            let field_guid = field.and_then(field_id).unwrap_or("");
-            let dataset_field = ctx.field_dict_get(field_guid);
+            // A `Measure Names` column cell carries the measure title (not a field guid):
+            // that title is the `field_dict` key of the measure placeholder.
+            let field_guid: Cow<'a, str> = if is_measure_name_column {
+                Cow::Owned(
+                    js_string(value)
+                        .trim_start_matches("title-")
+                        .to_string(),
+                )
+            } else {
+                Cow::Borrowed(field.and_then(field_id).unwrap_or(""))
+            };
+            let dataset_field = ctx.field_dict_get(&field_guid);
             let field_order_item: Cow<'a, str> =
                 if dataset_field.map(|field| field.is_measure()).unwrap_or(false) {
                     if let Some(dataset_field) = dataset_field {
@@ -5283,17 +5341,46 @@ impl<'a> SimpleViewBuilder<'a> {
                     )
                 });
 
+            // `generated_head_cell` takes `measures.skip(index)` for a `Measure Names`
+            // column (the index is the position in the mapped column list), else the
+            // whole measures list — its first entry decides the header `type`.
+            let measures_for_item = if is_measure_name_column {
+                measures.get(head.len())
+            } else {
+                measures.first()
+            };
+            let measure_type = measures_for_item.and_then(cell_type_for_field);
+
             let mut name = CellValue::Raw(value);
             let mut formatted_name = None;
             let mut sortable = true;
             let mut width = None;
             if let Some(dataset_field) = dataset_field {
-                let column_settings = dataset_field
-                    .item
-                    .get("columnSettings")
+                let column_settings_key = if is_measure_name_item {
+                    field
+                        .and_then(|field| field.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                } else {
+                    field_guid.as_ref()
+                };
+                let column_settings = ctx
+                    .field_dict_get(column_settings_key)
+                    .and_then(|field| field.item.get("columnSettings"))
                     .and_then(|settings| settings.get("column"));
                 width = column_width_value(column_settings);
-                if value.is_null() {
+                if is_measure_name_item {
+                    let fake_title = dataset_field
+                        .item
+                        .get("fakeTitle")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    name = CellValue::Str(Cow::Owned(if fake_title.is_empty() {
+                        js_string(value)
+                    } else {
+                        fake_title.to_string()
+                    }));
+                } else if value.is_null() {
                     formatted_name = Some(js_string(value));
                     sortable = false;
                 } else if dataset_field.is_number() {
@@ -6699,6 +6786,231 @@ mod pivot_forms_tests {
         assert!(typed.is_view());
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
         assert_eq!(typed.rows_len(), 0);
+    }
+
+    /// The chart config of a simple pivot: one row dimension, one or more measures, no
+    /// column placeholder. The data-api answers it with a `Measure Names` column.
+    fn simple_pivot_shared(measures: &[(&str, &str, &str)]) -> Value {
+        let measure_items: Vec<Value> = measures
+            .iter()
+            .map(|(guid, title, data_type)| {
+                json!({"guid": guid, "title": title, "type": "MEASURE", "data_type": data_type})
+            })
+            .collect();
+        json!({
+            "visualization": {
+                "id": "pivotTable",
+                "placeholders": [
+                    {"id": "pivot-table-columns", "items": []},
+                    {"id": "rows", "items": [
+                        {"guid": "f_region", "title": "Region", "type": "DIMENSION", "data_type": "string"}
+                    ]},
+                    {"id": "measures", "items": measure_items}
+                ]
+            },
+            "datasetsIds": ["ds"],
+            "colors": [],
+            "extraSettings": {},
+            "datasetsPartialFields": [[]]
+        })
+    }
+
+    /// The real `/pivot` request the charts engine sends: `autofill_legend: true`, one
+    /// dimension on the rows, the measures from the `measures` placeholder.
+    fn simple_pivot_request(measure_guids: &[&str]) -> dl_api::dto::PivotRequest {
+        use dl_api::dto::{PivotRequest, PivotRole, PivotSpecItem};
+        use dl_api::testing::{pivot_item, pivot_spec};
+        use dl_core::FieldRef;
+        use dl_query::Role;
+
+        let mut fields = vec![dl_api::FieldsItem::new(FieldRef::id("f_region"), Role::Row)];
+        for guid in measure_guids {
+            fields.push(dl_api::FieldsItem::new(FieldRef::id(*guid), Role::Measure));
+        }
+        let mut structure: Vec<PivotSpecItem> = vec![pivot_item(vec![0], PivotRole::Row)];
+        for index in 0..measure_guids.len() {
+            structure.push(pivot_item(vec![(index + 1) as i64], PivotRole::Measure));
+        }
+        PivotRequest {
+            fields,
+            pivot: pivot_spec(structure),
+            autofill_legend: true,
+            ..PivotRequest::default()
+        }
+    }
+
+    fn real_pivot_response(
+        dataset: &dl_core::Dataset,
+        request: &dl_api::dto::PivotRequest,
+        rows: Vec<Vec<Option<String>>>,
+    ) -> Value {
+        let service = dl_api::Service::new(
+            dl_api::executor::StaticExecutor::new(rows),
+            dl_query::Dialect::Postgres,
+        );
+        let response =
+            futures::executor::block_on(service.pivot(dataset, request)).expect("data-api pivot");
+        serde_json::to_value(&response).expect("pivot response json")
+    }
+
+    /// A `dl_api::Service` `/pivot` answer (not a handmade fixture): `autofill_legend`
+    /// appends the unused dataset fields as `info` legend items, `patch_pivot_legend`
+    /// adds the `Measure Names` column and the `Dimension Names` `pivot_info` item. This
+    /// is the production shape that the fast-path gate has to accept.
+    #[test]
+    fn fast_path_accepts_the_real_data_api_simple_pivot_response() {
+        use dl_api::testing::demo_dataset;
+
+        let request = simple_pivot_request(&["f_sales"]);
+        let response = real_pivot_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into())],
+                vec![Some("Asia".into()), Some("7".into())],
+            ],
+        );
+
+        let fields = response["fields"].as_array().expect("fields");
+        let measure_name = fields
+            .iter()
+            .find(|field| field["item_type"] == "measure_name")
+            .expect("the service's Measure Names legend item");
+        let dimension_name = fields
+            .iter()
+            .find(|field| field["item_type"] == "dimension_name")
+            .expect("the service's Dimension Names legend item");
+        assert_eq!(measure_name["id"], "__@measure_name__");
+        assert!(
+            fields
+                .iter()
+                .any(|field| field["item_type"] == "field"
+                    && field["role_spec"]["role"] == "info"),
+            "autofill_legend appends unused fields as info: {fields:?}"
+        );
+        let structure = response["pivot"]["structure"].as_array().expect("structure");
+        assert!(
+            structure
+                .iter()
+                .any(|item| item["role_spec"]["role"] == "pivot_info"),
+            "{structure:?}"
+        );
+        assert!(
+            structure.iter().any(|item| {
+                item["role_spec"]["role"] == "pivot_column" && item["title"] == "Measure Names"
+            }),
+            "the backend adds the Measure Names column: {structure:?}"
+        );
+        let columns = response["pivot_data"]["columns_with_info"]
+            .as_array()
+            .expect("columns");
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0]["cells"][0][0][0], json!("Sales"));
+        assert_eq!(
+            columns[0]["cells"][0][0][1],
+            measure_name["legend_item_id"]
+        );
+        assert_eq!(
+            response["pivot_data"]["row_dimension_headers"][0][0][1],
+            dimension_name["legend_item_id"]
+        );
+
+        let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        let typed = build_data_view(&shared, &json!({}), &response, "ru", None).unwrap();
+        assert!(
+            typed.is_view(),
+            "the real data-api pivot response must take the fast path"
+        );
+        assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
+    }
+
+    /// The same real shape with two measures: the backend's `Measure Names` column has one
+    /// column per measure (`measures.skip(index)` picks the header `type`).
+    #[test]
+    fn fast_path_accepts_real_data_api_measure_names_columns() {
+        use dl_api::testing::demo_dataset;
+
+        let request = simple_pivot_request(&["f_sales", "f_calc"]);
+        let response = real_pivot_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![
+                    Some("Europe".into()),
+                    Some("42".into()),
+                    Some("84".into()),
+                ],
+                vec![Some("Asia".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let columns = response["pivot_data"]["columns_with_info"]
+            .as_array()
+            .expect("columns");
+        assert_eq!(columns.len(), 2, "{columns:?}");
+        for column in columns {
+            assert_eq!(
+                column["cells"][0][0][1],
+                response["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|field| field["item_type"] == "measure_name")
+                    .unwrap()["legend_item_id"]
+            );
+        }
+        let shared = simple_pivot_shared(&[
+            ("f_sales", "Sales", "integer"),
+            ("f_calc", "Calc", "float"),
+        ]);
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        let typed = build_data_view(&shared, &json!({}), &response, "ru", None).unwrap();
+        assert!(typed.is_view(), "two measures behind Measure Names take the fast path");
+        assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
+    }
+
+    /// An autofilled `info` field of a markup/tree type does not reach the table and must
+    /// not disqualify the fast path; only the fields the structure references are checked.
+    #[test]
+    fn fast_path_ignores_unused_autofilled_markup_fields() {
+        use dl_api::testing::demo_dataset;
+        use dl_core::UserDataType;
+
+        let mut dataset = demo_dataset();
+        let mut markup = dataset.fields[0].clone();
+        markup.guid = "f_markup".to_string();
+        markup.title = "Markup".to_string();
+        markup.data_type = Some(UserDataType::Markup);
+        markup.initial_data_type = Some(UserDataType::Markup);
+        dataset.fields.push(markup);
+
+        let request = simple_pivot_request(&["f_sales"]);
+        let response = real_pivot_response(
+            &dataset,
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into())],
+                vec![Some("Asia".into()), Some("7".into())],
+            ],
+        );
+        let markup_field = response["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["id"] == "f_markup")
+            .expect("the autofilled markup field");
+        assert_eq!(markup_field["data_type"], "markup");
+        assert_eq!(markup_field["item_type"], "field");
+        assert_eq!(markup_field["role_spec"]["role"], "info");
+
+        let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        let typed = build_data_view(&shared, &json!({}), &response, "ru", None).unwrap();
+        assert!(
+            typed.is_view(),
+            "an unused autofilled markup field must not block the fast path"
+        );
+        assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
     }
 
     #[test]
