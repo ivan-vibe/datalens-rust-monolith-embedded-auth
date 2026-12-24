@@ -13,12 +13,12 @@
 //! or `Value` tree is built per cell.
 //!
 //! The legacy `Value` builder stays the reference for anything the simple view does not
-//! model (totals, annotations, bars, sparklines, nested column headers, ...): the fast
+//! model (totals, annotations, bars, nested column headers, ...): the fast
 //! path only runs when every field it would emit is represented here.
 
 use serde::ser::{SerializeMap, Serializer};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::borrow::Cow;
 
 /// One JSON value of a cell: a borrowed source value or a value the view derived from it.
@@ -208,6 +208,18 @@ impl Serialize for HeaderCell<'_> {
     }
 }
 
+/// The sparkline overlay `apply_pivot_sparkline` puts on a value cell: the series payload
+/// and dates, the optional second layer and the configured view options (`view`, `kind`,
+/// `colors`, `height`, `showDelta`, `showTooltips`, `layer*`, `formatting`, ...).
+#[derive(Debug, Clone)]
+pub struct SparklineCell<'a> {
+    pub values: Vec<Value>,
+    pub dates: Vec<String>,
+    pub secondary: Option<Vec<Value>>,
+    pub secondary_dates: Option<Vec<String>>,
+    pub options: &'a Map<String, Value>,
+}
+
 /// A value cell of a pivot row (`rows[i].values[j]`).
 #[derive(Debug, Clone)]
 pub struct ValueCell<'a> {
@@ -217,6 +229,9 @@ pub struct ValueCell<'a> {
     pub color_key: CellValue<'a>,
     pub cell_type: Option<&'static str>,
     pub formatted_value: Option<String>,
+    /// When present the cell is a sparkline: `type` becomes `"sparkline"`, `value` is the
+    /// series, and `dates`/`secondary`/`secondaryDates` plus the view options are added.
+    pub sparkline: Option<SparklineCell<'a>>,
 }
 
 impl Serialize for ValueCell<'_> {
@@ -226,15 +241,33 @@ impl Serialize for ValueCell<'_> {
         if let Some(field_id) = self.field_id {
             map.serialize_entry("fieldId", field_id)?;
         }
-        map.serialize_entry("value", &self.value)?;
+        match &self.sparkline {
+            Some(sparkline) => map.serialize_entry("value", &sparkline.values)?,
+            None => map.serialize_entry("value", &self.value)?,
+        }
         map.serialize_entry("colorKey", &self.color_key)?;
         map.serialize_entry("isTotalCell", &false)?;
         map.serialize_entry("css", &CellCss::Empty)?;
-        if let Some(cell_type) = self.cell_type {
-            map.serialize_entry("type", cell_type)?;
+        match &self.sparkline {
+            Some(_) => map.serialize_entry("type", "sparkline")?,
+            None => {
+                if let Some(cell_type) = self.cell_type {
+                    map.serialize_entry("type", cell_type)?;
+                }
+            }
         }
         if let Some(formatted) = &self.formatted_value {
             map.serialize_entry("formattedValue", formatted)?;
+        }
+        if let Some(sparkline) = &self.sparkline {
+            map.serialize_entry("dates", &sparkline.dates)?;
+            if let Some(secondary) = &sparkline.secondary {
+                map.serialize_entry("secondary", secondary)?;
+                map.serialize_entry("secondaryDates", &sparkline.secondary_dates)?;
+            }
+            for (key, value) in sparkline.options {
+                map.serialize_entry(key, value)?;
+            }
         }
         map.end()
     }

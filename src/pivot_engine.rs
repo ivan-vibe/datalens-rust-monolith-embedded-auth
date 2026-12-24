@@ -51,7 +51,7 @@
 
 use crate::pivot_view::{
     CellCss, CellValue, ColumnHead, HeadCell, HeaderCell, HeaderSort, PivotView, PlaceholderHead,
-    RowCell, RowDimensionHead, RowView, SortMeta, ValueCell,
+    RowCell, RowDimensionHead, RowView, SortMeta, SparklineCell, ValueCell,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -3782,6 +3782,207 @@ fn get_row_cell_metadata(
     Ok(Value::Object(cell))
 }
 
+/// The sparkline overlay [`apply_pivot_sparkline`] puts on a value cell, built from the
+/// pipeline's `PivotSparklines` series. `None` means the legacy function would leave the
+/// cell alone (no series for this row/column, or the column period filtered it away).
+fn sparkline_overlay<'a>(
+    series: &'a PivotSparklineSeries,
+    guid: &str,
+    row_key: &str,
+    column_key: &str,
+    column_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
+) -> Option<SparklineCell<'a>> {
+    let full_key = if column_key.is_empty() {
+        row_key.to_string()
+    } else {
+        format!("{row_key}\u{1f}{column_key}")
+    };
+    let (dates, values) = series
+        .rows
+        .get(&full_key)
+        .or_else(|| series.rows.get(row_key))?;
+    let limit_to_column = series
+        .options
+        .get("limitToColumn")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let limited = column_range.filter(|_| limit_to_column);
+    let (dates, values) = match limited {
+        Some((start, end)) => {
+            let mut kept_dates = Vec::new();
+            let mut kept_values = Vec::new();
+            let mut parseable = false;
+            for (date, value) in dates.iter().zip(values.iter()) {
+                match sparkline_date(date) {
+                    Some(day) => {
+                        parseable = true;
+                        if day >= start && day < end {
+                            kept_dates.push(date.clone());
+                            kept_values.push(value.clone());
+                        }
+                    }
+                    // A categorical granularity has no dates: keep the full categorical
+                    // series (the column period cannot be applied).
+                    None => {
+                        kept_dates.push(date.clone());
+                        kept_values.push(value.clone());
+                    }
+                }
+            }
+            if kept_dates.is_empty() && parseable {
+                return None;
+            }
+            (kept_dates, kept_values)
+        }
+        None => (dates.clone(), values.clone()),
+    };
+    let sort_guid = series
+        .options
+        .get("sparklineSortGuid")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let sort_desc = series
+        .options
+        .get("sparklineSortDirection")
+        .and_then(Value::as_str)
+        == Some("desc");
+    let (mut dates, mut values) = (dates, values);
+    if sort_guid == Some(guid) {
+        let mut pairs: Vec<(String, Value)> =
+            dates.iter().cloned().zip(values.iter().cloned()).collect();
+        pairs.sort_by(|left, right| {
+            let to_number = |value: &Value| -> f64 {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                    .unwrap_or(0.0)
+            };
+            let ordering = to_number(&left.1)
+                .partial_cmp(&to_number(&right.1))
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if sort_desc {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        });
+        dates = pairs.iter().map(|(date, _)| date.clone()).collect();
+        values = pairs.into_iter().map(|(_, value)| value).collect();
+    }
+    let (secondary, secondary_dates) = match series
+        .secondary
+        .get(&full_key)
+        .or_else(|| series.secondary.get(row_key))
+    {
+        Some(second) => {
+            let second_dates = series
+                .secondary_dates
+                .get(&full_key)
+                .or_else(|| series.secondary_dates.get(row_key));
+            // Align the second layer to the main periods, filling gaps with zeroes.
+            let aligned: Vec<Value> = match second_dates {
+                Some(second_dates) if !dates.is_empty() => {
+                    let by_date: std::collections::HashMap<&str, &Value> = second_dates
+                        .iter()
+                        .zip(second.iter())
+                        .map(|(date, value)| (date.as_str(), value))
+                        .collect();
+                    dates
+                        .iter()
+                        .map(|date| {
+                            by_date
+                                .get(date.as_str())
+                                .map(|value| (*value).clone())
+                                .unwrap_or_else(|| json!(0))
+                        })
+                        .collect()
+                }
+                _ => second.clone(),
+            };
+            (Some(aligned), Some(dates.clone()))
+        }
+        None => (None, None),
+    };
+    Some(SparklineCell {
+        values,
+        dates,
+        secondary,
+        secondary_dates,
+        options: &series.options,
+    })
+}
+
+/// Sparkline view options the simple view can emit: any `kind` (the view options are opaque
+/// JSON copied onto the cell) as long as an option key does not shadow a fixed value-cell
+/// field. Anything else is the legacy builder's job.
+fn sparkline_options_supported(sparklines: &PivotSparklines) -> bool {
+    const CELL_KEYS: [&str; 11] = [
+        "id",
+        "fieldId",
+        "value",
+        "colorKey",
+        "isTotalCell",
+        "css",
+        "type",
+        "formattedValue",
+        "dates",
+        "secondary",
+        "secondaryDates",
+    ];
+    sparklines.by_field.values().all(|series| {
+        series
+            .options
+            .keys()
+            .all(|key| !CELL_KEYS.contains(&key.as_str()))
+    })
+}
+
+/// `pivot_row_key` over the borrowing simple context (Value input).
+fn simple_pivot_row_key(ctx: &SimpleContext<'_>, header: &[Value]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::with_capacity(header.len());
+    for item in header {
+        if item.is_array() {
+            let (value, field) = simple_cell_identity(ctx, item)?;
+            if field.get("item_type").and_then(Value::as_str) == Some("measure_name") {
+                continue;
+            }
+            parts.push(match value {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            });
+        } else {
+            parts.push(String::new());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\u{1f}"))
+}
+
+/// `pivot_row_key` over the typed context: the same key from `PivotCellVector`s.
+fn typed_pivot_row_key(
+    ctx: &TypedSimpleContext<'_>,
+    header: &[dl_api::dto::PivotCellVector],
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::with_capacity(header.len());
+    for item in header {
+        if let Some(cell_vector) = item.as_ref() {
+            let first = cell_vector.first()?;
+            let (value, field) = ctx.cell_identity(first)?;
+            if field.item_type == "measure_name" {
+                continue;
+            }
+            parts.push(match value {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            });
+        } else {
+            parts.push(String::new());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\u{1f}"))
+}
+
 fn colorize_rows_by_color_field(
     ctx: &PivotContext<'_>,
     rows: &mut [Value],
@@ -4564,7 +4765,7 @@ pub fn build_data_view<'a>(
     params: &Value,
     response: &'a Value,
     lang: &'a str,
-    sparklines: Option<&PivotSparklines>,
+    sparklines: Option<&'a PivotSparklines>,
 ) -> Result<PivotData<'a>, String> {
     let Some(pivot_data) = response.get("pivot_data") else {
         return Err("data-api response is not a pivot response".to_string());
@@ -4583,7 +4784,7 @@ pub fn build_data_view<'a>(
         return Ok(PivotData::View(PivotView::empty()));
     }
     if simple_view_eligible(shared, response, sparklines) {
-        if let Some(view) = SimpleViewBuilder::new(shared, response)?.build()? {
+        if let Some(view) = SimpleViewBuilder::new(shared, response, sparklines)?.build()? {
             return Ok(PivotData::View(view));
         }
         std::hint::cold_path();
@@ -4596,8 +4797,9 @@ pub fn build_data_view<'a>(
 /// Whether the pivot response can be built as the typed simple view.
 ///
 /// Deliberately conservative: totals, annotations, bars/background settings, colors,
-/// sparklines, hierarchies, placeholder/total legends, markup/tree *used* fields and
-/// nested column headers keep the legacy builder.
+/// hierarchies, placeholder/total legends, markup/tree *used* fields and nested column
+/// headers keep the legacy builder. Sparkline overlays are modeled by the view for the
+/// simple pivots (the same series/options `apply_pivot_sparkline` reads).
 ///
 /// A real `/pivot` answer always carries service pseudo items the fast path must skip:
 /// the `measure_name` / `dimension_name` legend items, the `pivot_info` `Dimension Names`
@@ -4718,13 +4920,19 @@ fn simple_view_eligible(
     true
 }
 
-/// The shared-config half of the fast-path gate: no sparklines, no sub-totals, no colors,
-/// no hierarchies, no enabled bars/background and no `Measure Values` placeholder.
-/// `Measure Names` placeholders are allowed — the backend answers them with a
-/// `measure_name` column.
+/// The shared-config half of the fast-path gate: no sub-totals, no colors, no hierarchies,
+/// no enabled bars/background and no `Measure Values` placeholder. `Measure Names`
+/// placeholders are allowed — the backend answers them with a `measure_name` column.
+/// Sparkline overlays are modeled by the view (`sparkline_overlay`); only option keys that
+/// would shadow a fixed value-cell field fall back to the legacy builder.
 fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
-    if sparklines.is_some() || is_totals_enabled(shared) {
+    if is_totals_enabled(shared) {
         return false;
+    }
+    if let Some(sparklines) = sparklines {
+        if !sparkline_options_supported(sparklines) {
+            return false;
+        }
     }
     if shared
         .get("colors")
@@ -4997,10 +5205,15 @@ struct SimpleViewBuilder<'a> {
     ctx: SimpleContext<'a>,
     extra: &'a Value,
     number_formats: HashMap<usize, Value>,
+    sparklines: Option<&'a PivotSparklines>,
 }
 
 impl<'a> SimpleViewBuilder<'a> {
-    fn new(shared: &'a Value, response: &'a Value) -> Result<Self, String> {
+    fn new(
+        shared: &'a Value,
+        response: &'a Value,
+        sparklines: Option<&'a PivotSparklines>,
+    ) -> Result<Self, String> {
         let Some(ctx) = SimpleContext::new(shared, response) else {
             return Err("pivot response has no fields".to_string());
         };
@@ -5011,6 +5224,7 @@ impl<'a> SimpleViewBuilder<'a> {
             ctx,
             extra,
             number_formats: HashMap::new(),
+            sparklines,
         })
     }
 
@@ -5020,6 +5234,7 @@ impl<'a> SimpleViewBuilder<'a> {
         let response = self.response;
         let shared = self.shared;
         let ctx = &self.ctx;
+        let sparklines = self.sparklines;
         let Some(pivot_data) = response.get("pivot_data") else {
             return Ok(None);
         };
@@ -5044,6 +5259,26 @@ impl<'a> SimpleViewBuilder<'a> {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        // Sparkline column keys/ranges: only needed when the pipeline handed series in.
+        let sparkline_columns: Option<(
+            Vec<String>,
+            Vec<Option<(chrono::NaiveDate, chrono::NaiveDate)>>,
+        )> = sparklines.map(|_| {
+            let keys: Vec<String> = columns
+                .iter()
+                .map(|column| {
+                    let cells = column
+                        .get("cells")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    simple_pivot_row_key(ctx, cells).unwrap_or_default()
+                })
+                .collect();
+            let ranges = sparkline_column_ranges(&keys);
+            (keys, ranges)
+        });
+
         // ---- rows ---------------------------------------------------------------
         let mut rows: Vec<RowView<'a>> = Vec::with_capacity(rows_data.len());
         let mut cell_id: i64 = 0;
@@ -5065,6 +5300,7 @@ impl<'a> SimpleViewBuilder<'a> {
             let mut header_parents: Vec<&'a Value> = Vec::with_capacity(header.len());
             let mut measure_guid: &'a str = "";
             let mut field_order: Vec<Cow<'a, str>> = Vec::new();
+            let sparkline_row_key = sparklines.and_then(|_| simple_pivot_row_key(ctx, header));
 
             for (header_index, header_value) in header.iter().enumerate() {
                 if !js_truthy(header_value) {
@@ -5184,7 +5420,7 @@ impl<'a> SimpleViewBuilder<'a> {
                 }));
             }
 
-            for value_cell in values {
+            for (value_index, value_cell) in values.iter().enumerate() {
                 if !js_truthy(value_cell) {
                     cells.push(RowCell::Empty);
                     continue;
@@ -5240,6 +5476,23 @@ impl<'a> SimpleViewBuilder<'a> {
                         }
                     }
                 }
+                let mut sparkline = None;
+                if let (Some(sparklines), Some(guid), Some(row_key)) =
+                    (sparklines, field_id_out, sparkline_row_key.as_deref())
+                {
+                    if let Some(series) = sparklines.by_field.get(guid) {
+                        let column_key = sparkline_columns
+                            .as_ref()
+                            .and_then(|(keys, _)| keys.get(value_index))
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let column_range = sparkline_columns
+                            .as_ref()
+                            .and_then(|(_, ranges)| ranges.get(value_index).copied().flatten());
+                        sparkline =
+                            sparkline_overlay(series, guid, row_key, column_key, column_range);
+                    }
+                }
                 cells.push(RowCell::Value(ValueCell {
                     id,
                     field_id: field_id_out,
@@ -5247,6 +5500,7 @@ impl<'a> SimpleViewBuilder<'a> {
                     color_key: CellValue::Raw(raw_value),
                     cell_type,
                     formatted_value: formatted,
+                    sparkline,
                 }));
             }
             rows.push(RowView { cells });
@@ -5756,10 +6010,15 @@ struct TypedSimpleViewBuilder<'a> {
     ctx: TypedSimpleContext<'a>,
     extra: &'a Value,
     number_formats: HashMap<usize, Value>,
+    sparklines: Option<&'a PivotSparklines>,
 }
 
 impl<'a> TypedSimpleViewBuilder<'a> {
-    fn new(shared: &'a Value, response: &'a dl_api::dto::PivotResponse) -> Self {
+    fn new(
+        shared: &'a Value,
+        response: &'a dl_api::dto::PivotResponse,
+        sparklines: Option<&'a PivotSparklines>,
+    ) -> Self {
         let ctx = TypedSimpleContext::new(shared, response);
         let extra = shared.get("extraSettings").unwrap_or(&Value::Null);
         Self {
@@ -5768,6 +6027,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             ctx,
             extra,
             number_formats: HashMap::new(),
+            sparklines,
         }
     }
 
@@ -5778,6 +6038,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
         let response = self.response;
         let shared = self.shared;
         let ctx = &self.ctx;
+        let sparklines = self.sparklines;
         let pivot_data = &response.pivot_data;
         let structure = response.pivot.structure.as_slice();
         let pivot_totals = pivot_sub_totals(shared);
@@ -5791,6 +6052,19 @@ impl<'a> TypedSimpleViewBuilder<'a> {
         let rows_data = &pivot_data.rows;
         let columns = &pivot_data.columns_with_info;
 
+        // Sparkline column keys/ranges: only needed when the pipeline handed series in.
+        let sparkline_columns: Option<(
+            Vec<String>,
+            Vec<Option<(chrono::NaiveDate, chrono::NaiveDate)>>,
+        )> = sparklines.map(|_| {
+            let keys: Vec<String> = columns
+                .iter()
+                .map(|column| typed_pivot_row_key(ctx, &column.cells).unwrap_or_default())
+                .collect();
+            let ranges = sparkline_column_ranges(&keys);
+            (keys, ranges)
+        });
+
         // ---- rows ---------------------------------------------------------------
         let mut rows: Vec<RowView<'a>> = Vec::with_capacity(rows_data.len());
         let mut cell_id: i64 = 0;
@@ -5802,6 +6076,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             let mut header_parents: Vec<&'a Value> = Vec::with_capacity(header.len());
             let mut measure_guid: &'a str = "";
             let mut field_order: Vec<Cow<'a, str>> = Vec::new();
+            let sparkline_row_key = sparklines.and_then(|_| typed_pivot_row_key(ctx, header));
 
             for (header_index, header_value) in header.iter().enumerate() {
                 let Some(cell_vector) = header_value.as_ref() else {
@@ -5918,7 +6193,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 }));
             }
 
-            for value_cell in values {
+            for (value_index, value_cell) in values.iter().enumerate() {
                 let Some(cell_vector) = value_cell.as_ref() else {
                     cells.push(RowCell::Empty);
                     continue;
@@ -5968,6 +6243,23 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         }
                     }
                 }
+                let mut sparkline = None;
+                if let (Some(sparklines), Some(guid), Some(row_key)) =
+                    (sparklines, field_id_out, sparkline_row_key.as_deref())
+                {
+                    if let Some(series) = sparklines.by_field.get(guid) {
+                        let column_key = sparkline_columns
+                            .as_ref()
+                            .and_then(|(keys, _)| keys.get(value_index))
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let column_range = sparkline_columns
+                            .as_ref()
+                            .and_then(|(_, ranges)| ranges.get(value_index).copied().flatten());
+                        sparkline =
+                            sparkline_overlay(series, guid, row_key, column_key, column_range);
+                    }
+                }
                 cells.push(RowCell::Value(ValueCell {
                     id,
                     field_id: field_id_out,
@@ -5975,6 +6267,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     color_key: CellValue::Raw(raw_value),
                     cell_type,
                     formatted_value: formatted,
+                    sparkline,
                 }));
             }
             rows.push(RowView { cells });
@@ -6222,7 +6515,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
 pub fn build_data_view_typed<'a>(
     shared: &'a Value,
     response: &'a dl_api::dto::PivotResponse,
-    sparklines: Option<&PivotSparklines>,
+    sparklines: Option<&'a PivotSparklines>,
 ) -> Result<Option<PivotData<'a>>, String> {
     let pivot_data = &response.pivot_data;
     if pivot_data.rows.is_empty() && pivot_data.columns_with_info.is_empty() {
@@ -6231,7 +6524,7 @@ pub fn build_data_view_typed<'a>(
     if !simple_view_eligible_typed(shared, response, sparklines) {
         return Ok(None);
     }
-    match TypedSimpleViewBuilder::new(shared, response).build()? {
+    match TypedSimpleViewBuilder::new(shared, response, sparklines).build()? {
         Some(view) => Ok(Some(PivotData::View(view))),
         None => Ok(None),
     }
@@ -7904,8 +8197,8 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
-    /// When the typed fast path does not apply (sparklines, totals enabled, colors), the
-    /// caller materializes the Value body and the legacy builder still answers.
+    /// When the typed fast path does not apply (totals enabled, colors), the caller
+    /// materializes the Value body and the legacy builder still answers.
     #[test]
     fn typed_input_fallback_materializes_the_value_body() {
         use dl_api::testing::demo_dataset;
@@ -7947,23 +8240,283 @@ mod pivot_forms_tests {
         assert!(!totals_data.is_view());
         assert_eq!(serde_json::to_value(&totals_data).unwrap(), totals_legacy);
 
-        // Sparklines present: typed gate rejects; the materialized Value still answers.
+    }
+
+    fn sparkline_options(kind: &str) -> Map<String, Value> {
+        let mut options = Map::new();
+        options.insert("view".to_string(), json!("sparkline"));
+        options.insert("kind".to_string(), json!(kind));
+        options.insert(
+            "colors".to_string(),
+            json!(["#4FC3F7", "#E57BC0", "#E9A13B"]),
+        );
+        options.insert("height".to_string(), json!(30));
+        options.insert("name".to_string(), json!("Orders"));
+        options.insert("showTooltips".to_string(), json!(true));
+        options.insert("showDelta".to_string(), json!(true));
+        options.insert("limitToColumn".to_string(), json!(true));
+        options.insert(
+            "formatting".to_string(),
+            json!({"format": "number", "precision": 1, "showRankDelimiter": true}),
+        );
+        options
+    }
+
+    /// `PivotSparklines` for the real `Region x Sales` service answer: the Measure Names
+    /// column has an empty column key, so the series are keyed by the row key alone.
+    fn real_simple_sparklines() -> PivotSparklines {
+        let mut rows = HashMap::new();
+        rows.insert(
+            "Asia".to_string(),
+            (
+                vec!["2024-01-01".to_string(), "2024-02-01".to_string()],
+                vec![json!(7), json!(9)],
+            ),
+        );
+        rows.insert(
+            "Europe".to_string(),
+            (
+                vec![
+                    "2024-01-01".to_string(),
+                    "2024-02-01".to_string(),
+                    "2024-03-01".to_string(),
+                ],
+                vec![json!(42), json!(43), json!(44)],
+            ),
+        );
+        let mut by_field = HashMap::new();
+        by_field.insert(
+            "f_sales".to_string(),
+            PivotSparklineSeries {
+                options: sparkline_options("bars"),
+                rows,
+                secondary: HashMap::new(),
+                secondary_dates: HashMap::new(),
+            },
+        );
+        PivotSparklines { by_field }
+    }
+
+    /// `columned_response` with dated columns (2024-01-01, 2024-02-01, 2024-04-01) and a
+    /// third value per row: the column periods become [Jan, Feb), [Feb, Apr), [Apr, May).
+    fn sparkline_dated_response() -> Value {
+        let mut response = columned_response();
+        response["pivot_data"]["columns_with_info"] = json!([
+            {"cells": [[["2024-01-01", 0, 0]]],
+             "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+            {"cells": [[["2024-02-01", 0, 0]]],
+             "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+            {"cells": [[["2024-04-01", 0, 0]]],
+             "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}}
+        ]);
+        response["pivot_data"]["rows"] = json!([
+            {"header_with_info": {
+                "cells": [[["a", 1, 1]]],
+                "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+             "values": [[["10", 2, 2]], [["20", 2, 2]], [["30", 2, 2]]]},
+            {"header_with_info": {
+                "cells": [[["b", 1, 1]]],
+                "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+             "values": [[["30", 2, 2]], [["40", 2, 2]], [["50", 2, 2]]]}
+        ]);
+        response
+    }
+
+    /// A `PivotSparklines` with in-cell sort, two layers and a secondary series for both
+    /// a full-key and a row-key fallback entry.
+    fn dated_sparklines() -> PivotSparklines {
+        let mut options = sparkline_options("combo");
+        options.insert("sparklineSortGuid".to_string(), json!("m1"));
+        options.insert("sparklineSortDirection".to_string(), json!("desc"));
+        options.insert("layer1Kind".to_string(), json!("line"));
+        options.insert("layer1Color".to_string(), json!("#FF0000"));
+        options.insert("layer2Kind".to_string(), json!("bars"));
+        options.insert("layerOrder".to_string(), json!(["layer2", "layer1"]));
+        options.insert("totalMode".to_string(), json!("sum"));
+        options.insert("showTooltips".to_string(), json!(false));
+
+        let mut rows = HashMap::new();
+        rows.insert(
+            "a".to_string(),
+            (
+                vec![
+                    "2024-01-01".to_string(),
+                    "2024-01-15".to_string(),
+                    "2024-02-01".to_string(),
+                    "2024-02-15".to_string(),
+                ],
+                vec![json!(10), json!(11), json!(20), json!(21)],
+            ),
+        );
+        rows.insert(
+            "b".to_string(),
+            (
+                vec!["2024-01-01".to_string(), "2024-02-01".to_string()],
+                vec![json!(5), json!(6)],
+            ),
+        );
+        let mut secondary = HashMap::new();
+        secondary.insert(
+            "a\u{1f}2024-01-01".to_string(),
+            vec![json!(1), json!(2)],
+        );
+        secondary.insert("b".to_string(), vec![json!(3), json!(4)]);
+        let mut secondary_dates = HashMap::new();
+        secondary_dates.insert(
+            "a\u{1f}2024-01-01".to_string(),
+            vec!["2024-01-01".to_string(), "2024-01-15".to_string()],
+        );
+        secondary_dates.insert(
+            "b".to_string(),
+            vec!["2024-01-01".to_string(), "2024-02-01".to_string()],
+        );
+        let mut by_field = HashMap::new();
+        by_field.insert(
+            "m1".to_string(),
+            PivotSparklineSeries {
+                options,
+                rows,
+                secondary,
+                secondary_dates,
+            },
+        );
+        PivotSparklines { by_field }
+    }
+
+    /// Real service answer + `PivotSparklines`: the legacy cell has `type: "sparkline"`,
+    /// the series, dates and all view options; typed and Value fast paths equal it.
+    #[test]
+    fn sparkline_fast_path_matches_legacy_on_real_data_api_response() {
+        use dl_api::testing::demo_dataset;
+
+        let request = simple_pivot_request(&["f_sales"]);
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into())],
+                vec![Some("Asia".into()), Some("7".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
         let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
-        let sparklines = PivotSparklines {
-            by_field: HashMap::new(),
-        };
+        let sparklines = real_simple_sparklines();
+        let legacy =
+            build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+        // The legacy output really contains a sparkline cell (`Asia` row, Sales cell).
+        let sparkline_cell = &legacy["rows"][0]["cells"][1];
+        assert_eq!(sparkline_cell["type"], json!("sparkline"));
+        assert_eq!(sparkline_cell["view"], json!("sparkline"));
+        assert_eq!(sparkline_cell["kind"], json!("bars"));
+        assert_eq!(sparkline_cell["dates"], json!(["2024-01-01", "2024-02-01"]));
+        assert_eq!(sparkline_cell["value"], json!([7, 9]));
+        assert!(sparkline_cell["formattedValue"].is_string());
+
+        let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines))
+            .unwrap()
+            .expect("sparkline typed fast path");
+        assert!(typed_data.is_view());
+        assert_eq!(serde_json::to_value(&typed_data).unwrap(), legacy);
+
+        let value_data =
+            build_data_view(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+        assert!(value_data.is_view());
+        assert_eq!(serde_json::to_value(&value_data).unwrap(), legacy);
+    }
+
+    /// Dated columns: `limitToColumn` period filtering, in-cell sort, secondary layer
+    /// alignment and the "no point in this period → number stays" branch.
+    #[test]
+    fn sparkline_fast_path_dates_sort_secondary_and_missing_points_match_legacy() {
+        let value_body = sparkline_dated_response();
+        let shared = columned_shared();
+        let sparklines = dated_sparklines();
+        let legacy =
+            build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+
+        let a_jan = &legacy["rows"][0]["cells"][1];
+        assert_eq!(a_jan["type"], json!("sparkline"));
+        assert_eq!(a_jan["dates"], json!(["2024-01-15", "2024-01-01"]));
+        assert_eq!(a_jan["value"], json!([11, 10]));
+        assert_eq!(a_jan["secondary"], json!([2, 1]));
+        assert_eq!(
+            a_jan["secondaryDates"],
+            json!(["2024-01-15", "2024-01-01"])
+        );
+        assert_eq!(a_jan["layer1Kind"], json!("line"));
+        assert_eq!(a_jan["layerOrder"], json!(["layer2", "layer1"]));
+        assert_eq!(a_jan["view"], json!("sparkline"));
+        // The April column has no point in its period: the number stays.
+        assert_eq!(legacy["rows"][0]["cells"][3]["type"], json!("number"));
+        assert!(legacy["rows"][0]["cells"][3].get("dates").is_none());
+
+        let typed: dl_api::dto::PivotResponse =
+            serde_json::from_value(value_body.clone()).expect("typed fixture");
+        let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines))
+            .unwrap()
+            .expect("sparkline typed fast path");
+        assert!(typed_data.is_view());
+        assert_eq!(serde_json::to_value(&typed_data).unwrap(), legacy);
+        let value_data =
+            build_data_view(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+        assert!(value_data.is_view());
+        assert_eq!(serde_json::to_value(&value_data).unwrap(), legacy);
+
+        // `limitToColumn: false` keeps the whole timeline in every column.
+        let mut unlimited = dated_sparklines();
+        unlimited
+            .by_field
+            .get_mut("m1")
+            .unwrap()
+            .options
+            .insert("limitToColumn".to_string(), json!(false));
+        let legacy_unlimited =
+            build_data(&shared, &json!({}), &value_body, "ru", Some(&unlimited)).unwrap();
+        assert_eq!(
+            legacy_unlimited["rows"][0]["cells"][1]["dates"],
+            json!(["2024-02-15", "2024-02-01", "2024-01-15", "2024-01-01"])
+        );
+        let typed_unlimited = build_data_view_typed(&shared, &typed, Some(&unlimited))
+            .unwrap()
+            .expect("unlimited sparkline typed fast path");
+        assert!(typed_unlimited.is_view());
+        assert_eq!(
+            serde_json::to_value(&typed_unlimited).unwrap(),
+            legacy_unlimited
+        );
+        let value_unlimited =
+            build_data_view(&shared, &json!({}), &value_body, "ru", Some(&unlimited)).unwrap();
+        assert!(value_unlimited.is_view());
+        assert_eq!(
+            serde_json::to_value(&value_unlimited).unwrap(),
+            legacy_unlimited
+        );
+    }
+
+    /// An option key that would shadow a fixed value-cell field is outside the simple
+    /// view: the gate rejects it and the legacy builder handles the cell.
+    #[test]
+    fn unsupported_sparkline_options_fall_back() {
+        let value_body = sparkline_dated_response();
+        let shared = columned_shared();
+        let mut sparklines = dated_sparklines();
+        sparklines
+            .by_field
+            .get_mut("m1")
+            .unwrap()
+            .options
+            .insert("type".to_string(), json!("number"));
+        let legacy =
+            build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+        let typed: dl_api::dto::PivotResponse =
+            serde_json::from_value(value_body.clone()).expect("typed fixture");
         assert!(build_data_view_typed(&shared, &typed, Some(&sparklines))
             .unwrap()
             .is_none());
-        let sparkline_legacy =
-            build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
-        let sparkline_data =
+        let value_data =
             build_data_view(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
-        assert!(!sparkline_data.is_view());
-        assert_eq!(
-            serde_json::to_value(&sparkline_data).unwrap(),
-            sparkline_legacy
-        );
+        assert!(!value_data.is_view());
+        assert_eq!(serde_json::to_value(&value_data).unwrap(), legacy);
     }
 
     #[test]
