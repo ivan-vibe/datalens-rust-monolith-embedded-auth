@@ -336,22 +336,65 @@ fn group_thousands(text: &str) -> String {
     }
 }
 
+/// The `formatNumber` options of one field, parsed once instead of doing a `Value` map
+/// lookup per option for every cell.
+#[derive(Clone, Copy)]
+struct NumberFormat<'a> {
+    format: &'a str,
+    multiplier: f64,
+    prefix: &'a str,
+    postfix: &'a str,
+    label_mode: Option<&'a str>,
+    precision: Option<f64>,
+    show_rank_delimiter: bool,
+    unit_rate: Option<f64>,
+}
+
+impl<'a> NumberFormat<'a> {
+    /// `options` is the `formatting` object (or any `Value`; missing/invalid entries fall
+    /// back to the same defaults as [`format_number`]).
+    fn parse(options: Option<&'a Value>) -> Self {
+        let get = |key: &str| options.and_then(|options| options.get(key));
+        let unit = get("unit").and_then(Value::as_str);
+        let unit_rate = get("unitRate").and_then(Value::as_f64).or(match unit {
+            None | Some("default") => Some(0.0),
+            Some("auto") => None,
+            Some("k") => Some(1.0),
+            Some("m") => Some(2.0),
+            Some("b") => Some(3.0),
+            Some("t") => Some(4.0),
+            Some(_) => Some(0.0),
+        });
+        Self {
+            format: get("format").and_then(Value::as_str).unwrap_or("number"),
+            multiplier: get("multiplier").and_then(Value::as_f64).unwrap_or(1.0),
+            prefix: get("prefix").and_then(Value::as_str).unwrap_or(""),
+            postfix: get("postfix").and_then(Value::as_str).unwrap_or(""),
+            label_mode: get("labelMode").and_then(Value::as_str),
+            precision: get("precision").and_then(Value::as_f64),
+            show_rank_delimiter: get("showRankDelimiter")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            unit_rate,
+        }
+    }
+}
+
 /// `shared/modules/format-units` `formatNumber` for the option subset tables use.
 fn format_number(value: f64, options: &Value) -> Result<String, String> {
+    format_number_typed(value, &NumberFormat::parse(Some(options)))
+}
+
+/// [`format_number`] over the options parsed once per field.
+fn format_number_typed(value: f64, options: &NumberFormat<'_>) -> Result<String, String> {
     if !value.is_finite() {
         return Ok("NaN".to_string());
     }
-    let format = options
-        .get("format")
-        .and_then(Value::as_str)
-        .unwrap_or("number");
-    let mut multiplier = options
-        .get("multiplier")
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0);
-    let prefix = options.get("prefix").and_then(Value::as_str).unwrap_or("");
-    let postfix = options.get("postfix").and_then(Value::as_str).unwrap_or("");
-    let label_mode = options.get("labelMode").and_then(Value::as_str);
+    let format = options.format;
+    let mut multiplier = options.multiplier;
+    let prefix = options.prefix;
+    let postfix = options.postfix;
+    let label_mode = options.label_mode;
     let mut percent_suffix = "";
     match format {
         "number" => {}
@@ -364,24 +407,9 @@ fn format_number(value: f64, options: &Value) -> Result<String, String> {
     if label_mode == Some("percent") {
         percent_suffix = "%";
     }
-    let precision = options.get("precision").and_then(Value::as_f64);
-    let show_rank_delimiter = options
-        .get("showRankDelimiter")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let unit = options.get("unit").and_then(Value::as_str);
-    let unit_rate = options
-        .get("unitRate")
-        .and_then(Value::as_f64)
-        .or(match unit {
-            None | Some("default") => Some(0.0),
-            Some("auto") => None,
-            Some("k") => Some(1.0),
-            Some("m") => Some(2.0),
-            Some("b") => Some(3.0),
-            Some("t") => Some(4.0),
-            Some(_) => Some(0.0),
-        });
+    let precision = options.precision;
+    let show_rank_delimiter = options.show_rank_delimiter;
+    let unit_rate = options.unit_rate;
     let scaled = value * multiplier;
     let rate = match unit_rate {
         Some(rate) => rate.clamp(0.0, 4.0),
@@ -409,9 +437,21 @@ fn format_number(value: f64, options: &Value) -> Result<String, String> {
     };
     let unit_text = TABLE_UNITS.get(rate as usize).copied().unwrap_or("");
     let delimiter = if unit_text.is_empty() { "" } else { " " };
-    Ok(format!(
-        "{prefix}{formatted}{delimiter}{unit_text}{percent_suffix}{postfix}"
-    ))
+    let mut out = String::with_capacity(
+        prefix.len()
+            + formatted.len()
+            + delimiter.len()
+            + unit_text.len()
+            + percent_suffix.len()
+            + postfix.len(),
+    );
+    out.push_str(prefix);
+    out.push_str(&formatted);
+    out.push_str(delimiter);
+    out.push_str(unit_text);
+    out.push_str(percent_suffix);
+    out.push_str(postfix);
+    Ok(out)
 }
 
 fn chart_kit_format_number(value: f64, field: &Value) -> Result<String, String> {
@@ -4801,79 +4841,128 @@ fn shared_has_hierarchy(shared: &Value) -> bool {
 }
 
 /// A placeholder field plus the `data_type`/`title` the data-api legend actualized it
-/// with (`build_context` overwrites those two keys from the response fields).
+/// with (`build_context` overwrites those two keys from the response fields), with every
+/// setting the simple view reads per cell resolved once here instead of per-cell
+/// `Value::get` lookups.
 #[derive(Clone, Copy)]
 struct SimpleField<'a> {
-    item: &'a Value,
     data_type: &'a str,
     title: Option<&'a str>,
+    id: Option<&'a str>,
+    is_measure: bool,
+    is_measure_name: bool,
+    fake_title: Option<&'a str>,
+    format: Option<&'a str>,
+    number_format: Option<NumberFormat<'a>>,
+    column: Option<&'a Value>,
+    hint: Option<&'a Value>,
+    /// Raw `barsSettings` / `backgroundSettings` — only the colors/bars overlays read
+    /// them, so they stay borrowed JSON objects instead of being parsed per cell.
+    bars_settings: Option<&'a Value>,
+    background_settings: Option<&'a Value>,
 }
 
 impl<'a> SimpleField<'a> {
-    fn id(self) -> Option<&'a str> {
-        field_id(self.item)
+    fn new(item: &'a Value, data_type: &'a str, title: Option<&'a str>) -> Self {
+        let formatting = item
+            .get("formatting")
+            .filter(|value| value.is_object())
+            .filter(|value| value.as_object().map(|map| !map.is_empty()).unwrap_or(false));
+        let mut number_format = NumberFormat::parse(formatting);
+        if number_format.precision.is_none() && data_type == "float" {
+            number_format.precision = Some(2.0);
+        }
+        Self {
+            data_type,
+            title,
+            id: field_id(item),
+            is_measure: is_measure_field(item),
+            is_measure_name: item.get("type").and_then(Value::as_str) == Some("PSEUDO")
+                && matches!(title, Some(MEASURE_NAMES) | Some("Column Names")),
+            fake_title: item
+                .get("fakeTitle")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty()),
+            format: item.get("format").and_then(Value::as_str),
+            number_format: matches!(data_type, "integer" | "float").then_some(number_format),
+            column: item
+                .get("columnSettings")
+                .and_then(|settings| settings.get("column")),
+            hint: if item
+                .pointer("/hintSettings/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                item.pointer("/hintSettings/text")
+            } else {
+                None
+            },
+            bars_settings: item.get("barsSettings"),
+            background_settings: item.get("backgroundSettings"),
+        }
     }
-    fn is_number(self) -> bool {
+    fn id(&self) -> Option<&'a str> {
+        self.id
+    }
+    fn is_number(&self) -> bool {
         matches!(self.data_type, "integer" | "float")
     }
-    fn is_date(self) -> bool {
+    fn is_date(&self) -> bool {
         matches!(self.data_type, "date" | "datetime" | "genericdatetime")
     }
-    fn is_measure(self) -> bool {
-        is_measure_field(self.item)
+    fn is_measure(&self) -> bool {
+        self.is_measure
     }
     /// `is_measure_name` on the actualized field (its title comes from the response legend).
-    fn is_measure_name(self) -> bool {
-        self.item.get("type").and_then(Value::as_str) == Some("PSEUDO")
-            && matches!(self.title, Some(MEASURE_NAMES) | Some("Column Names"))
+    fn is_measure_name(&self) -> bool {
+        self.is_measure_name
     }
     /// `fake_title_or_title` on the actualized field.
-    fn fake_title_or_title(self) -> &'a str {
-        self.item
-            .get("fakeTitle")
-            .and_then(Value::as_str)
-            .filter(|title| !title.is_empty())
-            .or(self.title)
-            .unwrap_or("")
+    fn fake_title_or_title(&self) -> &'a str {
+        self.fake_title.or(self.title).unwrap_or("")
     }
 }
 
-/// The per-field number options `chart_kit_format_number` prepares, kept once per field
-/// instead of cloning `formatting` for every cell.
-fn simple_number_options(field: SimpleField<'_>) -> Value {
-    if !field.is_number() {
-        return json!({});
+fn simple_format_number(field: &SimpleField<'_>, value: f64) -> Result<String, String> {
+    match &field.number_format {
+        Some(options) => format_number_typed(value, options),
+        None => format_number_typed(value, &NumberFormat::parse(None)),
     }
-    let mut options = field
-        .item
-        .get("formatting")
-        .filter(|value| value.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    if options.as_object().map(Map::is_empty).unwrap_or(true) {
-        options = json!({});
-    }
-    if options.get("precision").and_then(Value::as_f64).is_none()
-        && field.data_type == "float"
-    {
-        options["precision"] = json!(2);
-    }
-    options
 }
 
-fn simple_format_number(
-    formats: &mut HashMap<usize, Value>,
-    field: SimpleField<'_>,
-    value: f64,
-) -> Result<String, String> {
-    let key = field.item as *const Value as usize;
-    let options = formats
-        .entry(key)
-        .or_insert_with(|| simple_number_options(field));
-    format_number(value, options)
+/// `fieldId={guid}__index={cell_id}` without the `format!` machinery on every cell.
+fn simple_view_cell_id<'a>(guid: Option<&str>, cell_id: i64) -> Cow<'a, str> {
+    let mut id = String::with_capacity(guid.map_or(0, str::len) + 30);
+    id.push_str("fieldId=");
+    if let Some(guid) = guid {
+        id.push_str(guid);
+    }
+    id.push_str("__index=");
+    push_i64(&mut id, cell_id);
+    Cow::Owned(id)
 }
 
-fn simple_cell_type_for_field(field: SimpleField<'_>) -> Option<&'static str> {
+fn push_i64(out: &mut String, value: i64) {
+    let mut buffer = [0u8; 20];
+    let mut index = buffer.len();
+    let mut number = value.unsigned_abs();
+    loop {
+        index -= 1;
+        buffer[index] = b'0' + (number % 10) as u8;
+        number /= 10;
+        if number == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push('-');
+    }
+    for &digit in &buffer[index..] {
+        out.push(digit as char);
+    }
+}
+
+fn simple_cell_type_for_field(field: &SimpleField<'_>) -> Option<&'static str> {
     if field.is_number() {
         Some("number")
     } else if field.is_date() {
@@ -5018,28 +5107,37 @@ fn typed_sort_meta<'a>(
     }
 }
 
+/// One legend item plus the index of the placeholder settings addressed by its
+/// `legend.id`, both resolved once so a cell lookup does not walk `field_dict` by string.
+#[derive(Clone, Copy)]
+struct TypedLegendField<'a> {
+    item: &'a dl_api::dto::LegendItem,
+    field: Option<usize>,
+}
+
 /// Borrowing context over the typed `PivotResponse.fields`: `field_dict` keeps the
-/// placeholder item + the legend's actualized data type/title; legend lookups return
-/// the typed `LegendItem`s instead of copied JSON values.
+/// placeholder fields' resolved settings (indexed by the placeholder key); `legend_fields`
+/// is a Vec sorted by legend id (binary search) carrying the typed `LegendItem` and the
+/// index of its resolved placeholder field instead of copied JSON values.
 struct TypedSimpleContext<'a> {
-    legend_fields: HashMap<i64, &'a dl_api::dto::LegendItem>,
-    field_dict: HashMap<&'a str, SimpleField<'a>>,
+    legend_fields: Vec<(i64, TypedLegendField<'a>)>,
+    field_dict: HashMap<&'a str, usize>,
+    fields: Vec<SimpleField<'a>>,
 }
 
 impl<'a> TypedSimpleContext<'a> {
     fn new(shared: &'a Value, response: &'a dl_api::dto::PivotResponse) -> Self {
-        let mut legend_fields: HashMap<i64, &'a dl_api::dto::LegendItem> = HashMap::new();
         let mut id_to_title: HashMap<&'a str, &'a str> = HashMap::new();
         let mut id_to_data_type: HashMap<&'a str, &'a str> = HashMap::new();
         for field in &response.fields {
-            legend_fields.insert(field.legend_item_id, field);
             id_to_title.insert(field.id.as_str(), field.title.as_str());
             id_to_data_type.insert(
                 field.id.as_str(),
                 crate::typed_data::data_type_str(field.data_type),
             );
         }
-        let mut field_dict: HashMap<&'a str, SimpleField<'a>> = HashMap::new();
+        let mut field_dict: HashMap<&'a str, usize> = HashMap::new();
+        let mut fields: Vec<SimpleField<'a>> = Vec::new();
         if let Some(placeholders) = shared
             .pointer("/visualization/placeholders")
             .and_then(Value::as_array)
@@ -5060,42 +5158,83 @@ impl<'a> TypedSimpleContext<'a> {
                         .get(guid)
                         .copied()
                         .or_else(|| item.get("title").and_then(Value::as_str));
-                    let field = SimpleField {
-                        item,
-                        data_type,
-                        title,
-                    };
-                    field_dict.insert(guid, field);
+                    let field = SimpleField::new(item, data_type, title);
+                    let index = fields.len();
+                    fields.push(field);
+                    field_dict.insert(guid, index);
                     if let Some(title) = title {
-                        field_dict.insert(title, field);
+                        field_dict.insert(title, index);
                     }
                 }
             }
         }
+        let mut legend_fields: Vec<(i64, TypedLegendField<'a>)> = response
+            .fields
+            .iter()
+            .map(|legend| {
+                (
+                    legend.legend_item_id,
+                    TypedLegendField {
+                        item: legend,
+                        field: field_dict.get(legend.id.as_str()).copied(),
+                    },
+                )
+            })
+            .collect();
+        legend_fields.sort_unstable_by_key(|(legend_item_id, _)| *legend_item_id);
         Self {
             legend_fields,
             field_dict,
+            fields,
         }
     }
 
-    fn field_dict_get(&self, key: &str) -> Option<SimpleField<'a>> {
-        self.field_dict.get(key).copied()
+    fn field_dict_get(&self, key: &str) -> Option<&SimpleField<'a>> {
+        let index = *self.field_dict.get(key)?;
+        self.fields.get(index)
+    }
+
+    fn field_at(&self, index: usize) -> &SimpleField<'a> {
+        &self.fields[index]
+    }
+
+    /// The response legend for a `legend_item_id` (sorted Vec binary search instead of
+    /// a per-cell HashMap lookup).
+    fn legend(&self, legend_item_id: i64) -> Option<TypedLegendField<'a>> {
+        self.legend_fields
+            .binary_search_by_key(&legend_item_id, |(id, _)| *id)
+            .ok()
+            .map(|index| self.legend_fields[index].1)
+    }
+
+    /// `dataset_field_from_cell` for an already resolved legend entry.
+    fn dataset_field_for_legend(
+        &self,
+        cell: &'a dl_api::dto::PivotCell,
+        legend: &TypedLegendField<'a>,
+    ) -> Option<&SimpleField<'a>> {
+        if legend.item.item_type == "measure_name" {
+            match &cell.0 {
+                Value::String(title) => {
+                    self.field_dict_get(title.trim_start_matches("title-"))
+                }
+                value => {
+                    let title = js_string(value);
+                    self.field_dict_get(title.trim_start_matches("title-"))
+                }
+            }
+        } else {
+            legend.field.map(|index| self.field_at(index))
+        }
     }
 
     /// `dataset_field_from_cell`: the placeholder field addressed by a response cell.
     fn dataset_field_from_cell(
         &self,
         cell: &'a dl_api::dto::PivotCell,
-    ) -> Option<SimpleField<'a>> {
-        let field = self.legend_fields.get(&cell.1)?;
-        if field.item_type == "measure_name" {
-            let guid = js_string(&cell.0)
-                .trim_start_matches("title-")
-                .to_string();
-            self.field_dict.get(guid.as_str()).copied()
-        } else {
-            self.field_dict.get(field.id.as_str()).copied()
-        }
+    ) -> Option<&SimpleField<'a>> {
+        let legend = self.legend(cell.1)?;
+        self.dataset_field_for_legend(cell, &legend)
     }
 
     /// `cell_identity` without the `Value` clones.
@@ -5103,8 +5242,8 @@ impl<'a> TypedSimpleContext<'a> {
         &self,
         cell: &'a dl_api::dto::PivotCell,
     ) -> Option<(&'a Value, &'a dl_api::dto::LegendItem)> {
-        let field = self.legend_fields.get(&cell.1).copied()?;
-        Some((&cell.0, field))
+        let legend = self.legend(cell.1)?;
+        Some((&cell.0, legend.item))
     }
 }
 
@@ -5132,13 +5271,13 @@ fn typed_map_columns_to_head<'a>(
         index: usize,
         map: &mut Vec<TypedHeadItem<'a>>,
     ) {
-        let mut unique_headers: Vec<String> = Vec::new();
+        let mut unique_headers: Vec<String> = Vec::with_capacity(columns.len());
         let mut temp: Vec<(
             String,
             &'a dl_api::dto::PivotCell,
             &'a dl_api::dto::PivotHeaderInfo,
             Vec<bool>,
-        )> = Vec::new();
+        )> = Vec::with_capacity(columns.len());
         for (row_index, (levels, meta)) in columns.iter().enumerate() {
             let Some(level) = levels.get(index) else {
                 continue;
@@ -5180,15 +5319,17 @@ fn typed_map_columns_to_head<'a>(
             unique_headers.push(key);
         }
         for (_key, cell, meta, indexes) in temp {
-            let sub_columns: Vec<(
+            let mut sub_columns: Vec<(
                 &'a [dl_api::dto::PivotCellVector],
                 &'a dl_api::dto::PivotHeaderInfo,
-            )> = columns
-                .iter()
-                .zip(indexes.iter())
-                .filter(|(_, selected)| **selected)
-                .map(|(entry, _)| *entry)
-                .collect();
+            )> = Vec::with_capacity(columns.len());
+            sub_columns.extend(
+                columns
+                    .iter()
+                    .zip(indexes.iter())
+                    .filter(|(_, selected)| **selected)
+                    .map(|(entry, _)| *entry),
+            );
             let mut sub = Vec::new();
             if sub_columns
                 .iter()
@@ -5211,7 +5352,7 @@ fn typed_map_columns_to_head<'a>(
         .iter()
         .map(|column| (column.cells.as_slice(), &column.header_info))
         .collect();
-    let mut map = Vec::new();
+    let mut map = Vec::with_capacity(columns.len());
     if !entries.is_empty() {
         map_level(&entries, 0, &mut map);
     }
@@ -5232,7 +5373,6 @@ fn typed_build_head_level<'a>(
     ctx: &TypedSimpleContext<'a>,
     data: &[TypedHeadItem<'a>],
     measures: &'a [Value],
-    formats: &mut HashMap<usize, Value>,
     sort: &TypedHeadSort<'a>,
     is_sort_by_column_allowed: bool,
     is_totals_enabled: bool,
@@ -5247,7 +5387,7 @@ fn typed_build_head_level<'a>(
         let cell = head_item.cell;
         let value = &cell.0;
         let legend_item_id = cell.1;
-        let field = ctx.legend_fields.get(&legend_item_id).copied();
+        let field = ctx.legend(legend_item_id).map(|entry| entry.item);
         let is_measure = field.map(|field| field.item_type.as_str()) == Some("measure_name");
         let is_measure_name_item =
             field.map(|field| field.id.as_str()) == Some(MEASURE_NAME_PSEUDO_ID);
@@ -5273,9 +5413,9 @@ fn typed_build_head_level<'a>(
             {
                 for legend in &item.legend_item_ids {
                     let resolved = ctx
-                        .legend_fields
-                        .get(legend)
-                        .and_then(|field| ctx.field_dict_get(field.id.as_str()));
+                        .legend(*legend)
+                        .and_then(|entry| entry.field)
+                        .map(|index| ctx.field_at(index));
                     if let Some(resolved) = resolved {
                         dataset_field = Some(resolved);
                         break;
@@ -5297,10 +5437,7 @@ fn typed_build_head_level<'a>(
             } else {
                 Cow::Borrowed(dataset_field.and_then(|field| field.id()).unwrap_or(""))
             };
-        let id = match dataset_field.and_then(|field| field.id()) {
-            Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
-            None => Cow::Owned(format!("fieldId=__index={cell_id}")),
-        };
+        let id = simple_view_cell_id(dataset_field.and_then(|field| field.id()), *cell_id);
         *cell_id += 1;
         let mut result = ColumnHead {
             id,
@@ -5329,13 +5466,13 @@ fn typed_build_head_level<'a>(
                     .chain(std::iter::once(field_order_item.clone()))
                     .collect(),
             };
-            let mut nested_prefix: Vec<&'a Value> = path_prefix.to_vec();
+            let mut nested_prefix: Vec<&'a Value> = Vec::with_capacity(path_prefix.len() + 1);
+            nested_prefix.extend_from_slice(path_prefix);
             nested_prefix.push(value);
             result.sub = typed_build_head_level(
                 ctx,
                 &head_item.sub,
                 measures_for_item,
-                formats,
                 &nested_sort,
                 is_sort_by_column_allowed,
                 is_totals_enabled,
@@ -5345,9 +5482,11 @@ fn typed_build_head_level<'a>(
                 &nested_prefix,
             )?;
         } else if is_sort_by_column_allowed {
-            let mut field_order = sort.field_order.clone();
+            let mut field_order = Vec::with_capacity(sort.field_order.len() + 1);
+            field_order.extend_from_slice(&sort.field_order);
             field_order.push(field_order_item.clone());
-            let mut sort_path: Vec<&'a Value> = path_prefix.to_vec();
+            let mut sort_path: Vec<&'a Value> = Vec::with_capacity(path_prefix.len() + 1);
+            sort_path.extend_from_slice(path_prefix);
             sort_path.push(value);
             result.custom = Some(typed_sort_meta(
                 head_item.column_sort_meta,
@@ -5365,15 +5504,10 @@ fn typed_build_head_level<'a>(
             };
             let column_settings = ctx
                 .field_dict_get(column_settings_key)
-                .and_then(|field| field.item.get("columnSettings"))
-                .and_then(|settings| settings.get("column"));
+                .and_then(|field| field.column);
             result.width = column_width_value(column_settings);
             if is_measure_name_item {
-                let fake_title = dataset_field
-                    .item
-                    .get("fakeTitle")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let fake_title = dataset_field.fake_title.unwrap_or("");
                 result.name = CellValue::Str(Cow::Owned(if fake_title.is_empty() {
                     js_string(value)
                 } else {
@@ -5384,16 +5518,12 @@ fn typed_build_head_level<'a>(
                 result.sortable = false;
             } else if dataset_field.is_number() {
                 let number = number_value(value).unwrap_or(0.0);
-                result.formatted_name = Some(simple_format_number(
-                    formats,
-                    dataset_field,
-                    number,
-                )?);
+                result.formatted_name = Some(simple_format_number(dataset_field, number)?);
             } else if dataset_field.is_date() {
                 result.name = CellValue::Str(Cow::Owned(format_date_value(
                     dataset_field.data_type,
                     value,
-                    dataset_field.item.get("format").and_then(Value::as_str),
+                    dataset_field.format,
                 )?));
             }
         }
@@ -5411,8 +5541,8 @@ fn typed_is_row_with_totals(
         header_cell
             .as_ref()
             .and_then(|cells| cells.first())
-            .and_then(|first| ctx.legend_fields.get(&first.1))
-            .map(|field| field.item_type == "placeholder")
+            .and_then(|first| ctx.legend(first.1))
+            .map(|entry| entry.item.item_type == "placeholder")
             .unwrap_or(false)
     })
 }
@@ -5421,19 +5551,17 @@ fn typed_is_row_with_totals(
 fn typed_header_totals_index_map(
     ctx: &TypedSimpleContext<'_>,
     columns: &[dl_api::dto::PivotHeaderWithInfo],
-) -> HashSet<usize> {
-    let mut map = HashSet::new();
+) -> Vec<bool> {
+    let mut map = vec![false; columns.len()];
     for (index, column) in columns.iter().enumerate() {
         let has_totals = column.cells.iter().any(|cell| {
             cell.as_ref()
                 .and_then(|cells| cells.first())
-                .and_then(|first| ctx.legend_fields.get(&first.1))
-                .map(|field| field.item_type == "placeholder")
+                .and_then(|first| ctx.legend(first.1))
+                .map(|entry| entry.item.item_type == "placeholder")
                 .unwrap_or(false)
         });
-        if has_totals {
-            map.insert(index);
-        }
+        map[index] = has_totals;
     }
     map
 }
@@ -5636,14 +5764,14 @@ fn typed_pivot_values_by_field(
                 let show_in_totals = ctx
                     .field_dict_get(guid)
                     .filter(|item| {
-                        item.item
-                            .pointer("/barsSettings/enabled")
+                        item.bars_settings
+                            .and_then(|settings| settings.get("enabled"))
                             .and_then(Value::as_bool)
                             .unwrap_or(false)
                     })
                     .and_then(|item| {
-                        item.item
-                            .pointer("/barsSettings/showBarsInTotals")
+                        item.bars_settings
+                            .and_then(|settings| settings.get("showBarsInTotals"))
                             .and_then(Value::as_bool)
                     })
                     .unwrap_or(false);
@@ -5663,10 +5791,11 @@ fn typed_pivot_bars_by_field(
     values_by_field: &HashMap<String, Vec<Value>>,
 ) -> HashMap<String, PivotBars> {
     let mut bars: HashMap<String, PivotBars> = HashMap::new();
-    for (key, item) in &ctx.field_dict {
+    for (key, index) in &ctx.field_dict {
+        let item = ctx.field_at(*index);
         if item
-            .item
-            .pointer("/barsSettings/enabled")
+            .bars_settings
+            .and_then(|settings| settings.get("enabled"))
             .and_then(Value::as_bool)
             != Some(true)
         {
@@ -5676,11 +5805,7 @@ fn typed_pivot_bars_by_field(
             continue;
         };
         let column_values = values_by_field.get(guid).cloned().unwrap_or_default();
-        let bars_settings = item
-            .item
-            .get("barsSettings")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let bars_settings = item.bars_settings.cloned().unwrap_or_else(|| json!({}));
         bars.insert(
             key.to_string(),
             PivotBars {
@@ -5695,8 +5820,9 @@ fn typed_pivot_bars_by_field(
 /// `field_backgrounds` over the typed field dictionary.
 fn typed_field_backgrounds(ctx: &TypedSimpleContext<'_>) -> HashMap<String, FieldBackground> {
     let mut backgrounds = HashMap::new();
-    for (key, item) in &ctx.field_dict {
-        let Some(settings) = item.item.get("backgroundSettings").filter(|settings| {
+    for (key, index) in &ctx.field_dict {
+        let item = ctx.field_at(*index);
+        let Some(settings) = item.background_settings.filter(|settings| {
             settings
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -5725,14 +5851,13 @@ fn typed_field_backgrounds(ctx: &TypedSimpleContext<'_>) -> HashMap<String, Fiel
 
 /// `getBarSettingsValue` with the typed (actualized) field view.
 fn typed_bar_cell_settings(
-    field: SimpleField<'_>,
+    field: &SimpleField<'_>,
     row_value: &Value,
     bars: &PivotBars,
     is_total_cell: bool,
 ) -> (f64, String, Option<String>, bool) {
     let bars_settings = field
-        .item
-        .get("barsSettings")
+        .bars_settings
         .cloned()
         .unwrap_or_else(|| json!({}));
     let color_settings = bars_settings
@@ -5764,9 +5889,8 @@ fn typed_bar_cell_settings(
             .filter(|color| !color.is_empty()),
         _ => None,
     };
-    let format_options = simple_number_options(field);
     let (number, formatted_value) = match number_value(row_value) {
-        Some(number) => (number, format_number(number, &format_options).unwrap_or_default()),
+        Some(number) => (number, simple_format_number(field, number).unwrap_or_default()),
         None => (0.0, js_string(row_value)),
     };
     let show_in_totals = bars_settings
@@ -6029,7 +6153,6 @@ struct TypedSimpleViewBuilder<'a> {
     response: &'a dl_api::dto::PivotResponse,
     ctx: TypedSimpleContext<'a>,
     extra: &'a Value,
-    number_formats: HashMap<usize, Value>,
     sparklines: Option<&'a PivotSparklines>,
     lang: &'a str,
 }
@@ -6048,7 +6171,6 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             response,
             ctx,
             extra,
-            number_formats: HashMap::new(),
             sparklines,
             lang,
         }
@@ -6056,7 +6178,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
 
     /// `None` means the shape is outside the simple view — the caller materializes the
     /// `Value` body and takes the legacy route.
-    fn build(mut self) -> Result<Option<PivotView<'a>>, String> {
+    fn build(self) -> Result<Option<PivotView<'a>>, String> {
         let response = self.response;
         let shared = self.shared;
         let ctx = &self.ctx;
@@ -6077,10 +6199,10 @@ impl<'a> TypedSimpleViewBuilder<'a> {
         let is_totals_enabled = is_totals_enabled(shared);
         let header_totals = typed_header_totals_index_map(ctx, columns);
         let annotations = typed_annotations_map(structure);
-        let has_bars = ctx.field_dict.values().any(|field| {
+        let has_bars = ctx.fields.iter().any(|field| {
             field
-                .item
-                .pointer("/barsSettings/enabled")
+                .bars_settings
+                .and_then(|settings| settings.get("enabled"))
                 .and_then(Value::as_bool)
                 == Some(true)
         });
@@ -6115,7 +6237,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             let mut cells: Vec<RowCell<'a>> = Vec::with_capacity(header.len() + values.len());
             let mut header_parents: Vec<&'a Value> = Vec::with_capacity(header.len());
             let mut measure_guid: &'a str = "";
-            let mut field_order: Vec<Cow<'a, str>> = Vec::new();
+            let mut field_order: Vec<Cow<'a, str>> = Vec::with_capacity(header.len());
             let sparkline_row_key = sparklines.and_then(|_| typed_pivot_row_key(ctx, header));
 
             for (header_index, header_value) in header.iter().enumerate() {
@@ -6126,7 +6248,9 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 let Some(first_cell) = cell_vector.first() else {
                     return Ok(None);
                 };
-                let dataset_field = ctx.dataset_field_from_cell(first_cell);
+                let legend_entry = ctx.legend(first_cell.1);
+                let dataset_field = legend_entry
+                    .and_then(|legend| ctx.dataset_field_for_legend(first_cell, &legend));
                 let is_measure = dataset_field.map(|field| field.is_measure()).unwrap_or(false);
                 if let Some(field) = dataset_field {
                     if measure_guid.is_empty() && is_measure {
@@ -6146,32 +6270,24 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 {
                     return Ok(None);
                 }
-                let legend = first_cell.1;
-                if ctx
-                    .legend_fields
-                    .get(&legend)
-                    .map(|field| field.id.as_str())
+                if legend_entry
+                    .map(|entry| entry.item.id.as_str())
                     == Some(MEASURE_NAME_PSEUDO_ID)
                 {
                     return Ok(None);
                 }
 
                 let is_total_header = is_totals_row && raw_value.as_str() == Some("");
-                let id = match dataset_field.and_then(|field| field.id()) {
-                    Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
-                    None => Cow::Owned(format!("fieldId=__index={cell_id}")),
-                };
+                let id = simple_view_cell_id(dataset_field.and_then(|field| field.id()), cell_id);
                 cell_id += 1;
 
                 let mut value = CellValue::Raw(raw_value);
                 let mut cell_type = None;
                 let mut field_id_out = None;
                 let mut formatted = None;
-                let metadata_field = ctx
-                    .legend_fields
-                    .get(&legend)
-                    .map(|field| field.id.as_str())
-                    .and_then(|key| ctx.field_dict_get(key));
+                let metadata_field = legend_entry
+                    .and_then(|entry| entry.field)
+                    .map(|index| ctx.field_at(index));
                 if let Some(field) = metadata_field {
                     if field.is_number() {
                         cell_type = Some("number");
@@ -6179,17 +6295,13 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         if !raw_value.is_null() {
                             let number = number_value(raw_value).unwrap_or(0.0);
                             value = CellValue::Number(number);
-                            formatted = Some(simple_format_number(
-                                &mut self.number_formats,
-                                field,
-                                number,
-                            )?);
+                            formatted = Some(simple_format_number(field, number)?);
                         }
                     } else if field.is_date() && js_truthy(raw_value) {
                         formatted = Some(format_date_value(
                             field.data_type,
                             raw_value,
-                            field.item.get("format").and_then(Value::as_str),
+                            field.format,
                         )?);
                     }
                 }
@@ -6212,7 +6324,8 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     if value.is_null() {
                         sort = Some(HeaderSort::NullMessage);
                     } else {
-                        let mut path = header_parents.clone();
+                        let mut path = Vec::with_capacity(header_parents.len() + 1);
+                        path.extend_from_slice(&header_parents);
                         path.push(raw_value);
                         let meta = typed_sort_meta(
                             header_info,
@@ -6245,7 +6358,9 @@ impl<'a> TypedSimpleViewBuilder<'a> {
 
             for (value_index, value_cell) in values.iter().enumerate() {
                 let Some(cell_vector) = value_cell.as_ref() else {
-                    cells.push(if is_totals_row || header_totals.contains(&value_index) {
+                    cells.push(if is_totals_row
+                        || header_totals.get(value_index).copied().unwrap_or(false)
+                    {
                         RowCell::EmptyTotals
                     } else {
                         RowCell::Empty
@@ -6255,16 +6370,15 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 let Some(first_cell) = cell_vector.first() else {
                     return Ok(None);
                 };
-                let dataset_field = ctx.dataset_field_from_cell(first_cell);
-                let id = match dataset_field.and_then(|field| field.id()) {
-                    Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
-                    None => Cow::Owned(format!("fieldId=__index={cell_id}")),
-                };
-                let field_id_out = dataset_field.and_then(|field| field.id());
-                cell_id += 1;
-                let Some((raw_value, pivot_field)) = ctx.cell_identity(first_cell) else {
+                let Some(legend_entry) = ctx.legend(first_cell.1) else {
                     return Ok(None);
                 };
+                let dataset_field = ctx.dataset_field_for_legend(first_cell, &legend_entry);
+                let id = simple_view_cell_id(dataset_field.and_then(|field| field.id()), cell_id);
+                let field_id_out = dataset_field.and_then(|field| field.id());
+                cell_id += 1;
+                let raw_value = &first_cell.0;
+                let pivot_field = legend_entry.item;
                 let is_totals_row_value = pivot_field.role_spec.role == dl_query::Role::Total;
                 let color_key = match typed_get_annotation(cell_vector, &annotations, "background-color")
                 {
@@ -6306,18 +6420,14 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                             } else {
                                 let number = number_value(raw_value).unwrap_or(0.0);
                                 output_value = CellValue::Number(number);
-                                formatted = Some(simple_format_number(
-                                    &mut self.number_formats,
-                                    field,
-                                    number,
-                                )?);
+                                formatted = Some(simple_format_number(field, number)?);
                             }
                         } else if field.is_date() {
                             cell_type = Some("date");
                             formatted = Some(format_date_value(
                                 field.data_type,
                                 raw_value,
-                                field.item.get("format").and_then(Value::as_str),
+                                field.format,
                             )?);
                         }
                     }
@@ -6405,7 +6515,6 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             ctx,
             &mapped,
             measures,
-            &mut self.number_formats,
             &sort,
             is_sort_by_column_allowed,
             is_totals_enabled,
@@ -6456,11 +6565,10 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             let sortable = !field.is_measure_name();
             let cell_type = simple_cell_type_for_field(field);
             let field_guid = field.id();
-            let id = field_guid
-                .map(|guid| Cow::Owned(format!("fieldId={guid}__index={cell_id}")));
+            let id = field_guid.map(|guid| simple_view_cell_id(Some(guid), cell_id));
             cell_id += 1;
             let format = if cell_type == Some("date") {
-                Some(match field.item.get("format").and_then(Value::as_str) {
+                Some(match field.format {
                     Some(format) => Cow::Borrowed(format),
                     None => Cow::Borrowed(
                         if matches!(field.data_type, "datetime" | "genericdatetime") {
@@ -6473,16 +6581,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             } else {
                 None
             };
-            let hint = if field
-                .item
-                .pointer("/hintSettings/enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                field.item.pointer("/hintSettings/text")
-            } else {
-                None
-            };
+            let hint = field.hint;
             let Some(head_cell) = head.get_mut(index) else {
                 continue;
             };
@@ -7649,6 +7748,82 @@ mod pivot_forms_tests {
             &json!({}),
             &columned_response(),
             "en",
+        );
+    }
+
+    /// The pre-parsed [`NumberFormat`] must keep every `format_number` option behaving
+    /// exactly like the `Value`-driven version, including invalid formats (Err) and
+    /// non-finite values.
+    #[test]
+    fn typed_number_format_options_match_value_format() {
+        let formats = [
+            json!({}),
+            json!({"format": "percent", "precision": 1}),
+            json!({"format": "number", "precision": 0, "showRankDelimiter": false}),
+            json!({"format": "number", "prefix": "$", "postfix": " pcs"}),
+            json!({"format": "number", "unit": "auto"}),
+            json!({"format": "number", "unit": "k", "unitRate": 2.5}),
+            json!({"format": "number", "unit": "m", "labelMode": "percent"}),
+            json!({"format": "number", "precision": -1}),
+            json!({"format": "bogus"}),
+        ];
+        for options in &formats {
+            let parsed = NumberFormat::parse(Some(options));
+            for value in [0.0, 1.0, -1234.5, 1.0e9, f64::NAN, f64::INFINITY] {
+                assert_eq!(
+                    format_number(value, options),
+                    format_number_typed(value, &parsed),
+                    "value {value} with options {options}"
+                );
+            }
+        }
+    }
+
+    /// The placeholder settings the hot loop used to read through `Value::get` are
+    /// resolved once per field: number formatting, date format, width, hint and measure
+    /// flags. The typed and legacy builders must still agree on a matrix of options.
+    #[test]
+    fn fast_path_number_format_options_match_legacy() {
+        let formats = [
+            json!({"format": "percent", "precision": 1}),
+            json!({"format": "number", "precision": 0, "showRankDelimiter": false}),
+            json!({"format": "number", "unit": "auto", "prefix": "$"}),
+            json!({"format": "number", "unit": "k", "labelMode": "percent"}),
+            json!({"format": "number", "multiplier": 2, "postfix": " pcs"}),
+        ];
+        for formatting in formats {
+            let measure = json!({
+                "guid": "m1", "title": "Orders", "type": "MEASURE", "data_type": "integer",
+                "formatting": formatting,
+            });
+            let shared = settings_shared(measure);
+            let response = settings_response(
+                json!([settings_row("a", "1234"), settings_row("b", "-7")]),
+                settings_fields(),
+                settings_structure(None),
+            );
+            assert_fast_path_matches_legacy(&shared, &json!({}), &response, "ru");
+        }
+    }
+
+    #[test]
+    fn typed_simple_field_settings_are_precomputed() {
+        let shared = decorated_shared();
+        let response = typed_fixture(&decorated_response());
+        let ctx = TypedSimpleContext::new(&shared, &response);
+        let field = ctx.field_dict_get("day").expect("day placeholder");
+        assert_eq!(field.format, Some("YYYY-MM-DD"));
+        assert_eq!(field.fake_title_or_title(), "Day");
+        assert_eq!(field.hint.and_then(Value::as_str), Some("pick a day"));
+        assert_eq!(column_width_value(field.column), Some("120px".to_string()));
+        let measure = ctx.field_dict_get("m1").expect("measure placeholder");
+        assert!(measure.is_number());
+        assert_eq!(measure.number_format.unwrap().precision, Some(2.0));
+        assert_eq!(
+            ctx.legend(1)
+                .and_then(|entry| entry.field)
+                .and_then(|index| ctx.field_at(index).id()),
+            Some("m1")
         );
     }
 
