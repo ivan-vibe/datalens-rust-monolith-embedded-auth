@@ -77,6 +77,35 @@ pub enum CellCss {
 /// `TABLE_TOTALS_BG` (`helpers/totals.ts`).
 const TABLE_TOTALS_BG: &str = "var(--g-color-base-generic)";
 
+impl CellCss {
+    /// The object the enum serializes to; used to merge the color overlays in.
+    pub fn to_map(self) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        match self {
+            Self::Empty => {}
+            Self::Cursor => {
+                map.insert("cursor".to_string(), serde_json::json!("pointer"));
+            }
+            Self::Totals => {
+                map.insert(
+                    "background-color".to_string(),
+                    serde_json::json!(TABLE_TOTALS_BG),
+                );
+                map.insert("font-weight".to_string(), serde_json::json!(500));
+            }
+            Self::TotalsCursor => {
+                map.insert(
+                    "background-color".to_string(),
+                    serde_json::json!(TABLE_TOTALS_BG),
+                );
+                map.insert("font-weight".to_string(), serde_json::json!(500));
+                map.insert("cursor".to_string(), serde_json::json!("pointer"));
+            }
+        }
+        map
+    }
+}
+
 impl Serialize for CellCss {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(match self {
@@ -237,6 +266,15 @@ pub struct SparklineCell<'a> {
     pub options: &'a Map<String, Value>,
 }
 
+/// Bars overlay of a value cell (`bar_cell_settings`): the extra fields and view options.
+#[derive(Debug, Clone)]
+pub struct BarCell {
+    pub show_bar: bool,
+    pub bar_color: Option<String>,
+    /// `bar_view_options` — cloned into every bar cell like the legacy metadata merge.
+    pub options: serde_json::Map<String, Value>,
+}
+
 /// A value cell of a pivot row (`rows[i].values[j]`).
 #[derive(Debug, Clone)]
 pub struct ValueCell<'a> {
@@ -251,6 +289,9 @@ pub struct ValueCell<'a> {
     pub sparkline: Option<Box<SparklineCell<'a>>>,
     pub css: CellCss,
     pub is_total_cell: bool,
+    /// The css object after the colors overlays were merged in (wins over `css`).
+    pub css_map: Option<Box<serde_json::Map<String, Value>>>,
+    pub bar: Option<Box<BarCell>>,
 }
 
 impl Serialize for ValueCell<'_> {
@@ -266,7 +307,10 @@ impl Serialize for ValueCell<'_> {
         }
         map.serialize_entry("colorKey", &self.color_key)?;
         map.serialize_entry("isTotalCell", &self.is_total_cell)?;
-        map.serialize_entry("css", &self.css)?;
+        match &self.css_map {
+            Some(css) => map.serialize_entry("css", css)?,
+            None => map.serialize_entry("css", &self.css)?,
+        }
         match &self.sparkline {
             Some(_) => map.serialize_entry("type", "sparkline")?,
             None => {
@@ -277,6 +321,22 @@ impl Serialize for ValueCell<'_> {
         }
         if let Some(formatted) = &self.formatted_value {
             map.serialize_entry("formattedValue", formatted)?;
+        }
+        if let Some(bar) = &self.bar {
+            if let Some(color) = &bar.bar_color {
+                map.serialize_entry("barColor", color)?;
+            }
+            map.serialize_entry("showBar", &bar.show_bar)?;
+            for (key, value) in &bar.options {
+                // The sparkline overlay is applied after the bars metadata and its options
+                // overwrite same-named bar options (e.g. `view`).
+                if let Some(sparkline) = &self.sparkline {
+                    if sparkline.options.contains_key(key) {
+                        continue;
+                    }
+                }
+                map.serialize_entry(key, value)?;
+            }
         }
         if let Some(sparkline) = &self.sparkline {
             map.serialize_entry("dates", &sparkline.dates)?;

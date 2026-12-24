@@ -50,8 +50,8 @@
 //!     formatting; the default date masks.
 
 use crate::pivot_view::{
-    CellCss, CellValue, ColumnHead, HeadCell, HeaderCell, HeaderSort, PivotView, PlaceholderHead,
-    RowCell, RowDimensionHead, RowView, SortMeta, SparklineCell, ValueCell,
+    BarCell, CellCss, CellValue, ColumnHead, HeadCell, HeaderCell, HeaderSort, PivotView,
+    PlaceholderHead, RowCell, RowDimensionHead, RowView, SortMeta, SparklineCell, ValueCell,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -4733,23 +4733,31 @@ impl Serialize for PivotData<'_> {
     }
 }
 
-/// The shared-config half of the fast-path gate: no colors, no hierarchies, no enabled
-/// bars/background and no `Measure Values` placeholder. `Measure Names` placeholders are
-/// allowed — the backend answers them with a `measure_name` column. Sparkline overlays
-/// are modeled by the view (`sparkline_overlay`; only option keys that would shadow a
-/// fixed value-cell field fall back), and totals plus nested column headers are part of
-/// the typed builder.
+/// The shared-config half of the fast-path gate: no hierarchies and no `Measure Values`
+/// placeholder; colors (`colors`/`colorsConfig`, the `color` annotation) and the field
+/// `barsSettings` / `backgroundSettings` annotations are modeled by the typed builder.
+/// `colorsConfig.nullMode == "as-0"` still falls back (it styles hole cells the view
+/// does not model). `Measure Names` placeholders are allowed — the backend answers them
+/// with a `measure_name` column. Sparkline overlays are modeled by the view
+/// (`sparkline_overlay`; only option keys that would shadow a fixed value-cell field
+/// fall back), and totals plus nested column headers are part of the typed builder.
 fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
     if let Some(sparklines) = sparklines {
         if !sparkline_options_supported(sparklines) {
             return false;
         }
     }
+    // Colors are modeled (field background + colors gradient). `nullMode: "as-0"` would
+    // also style hole cells, which the typed view does not model yet.
     if shared
         .get("colors")
         .and_then(Value::as_array)
         .map(|colors| !colors.is_empty())
         .unwrap_or(false)
+        && shared
+            .pointer("/colorsConfig/nullMode")
+            .and_then(Value::as_str)
+            == Some("as-0")
     {
         return false;
     }
@@ -4757,17 +4765,6 @@ fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklin
         return false;
     }
     for item in all_placeholder_items(shared) {
-        if item
-            .pointer("/barsSettings/enabled")
-            .and_then(Value::as_bool)
-            == Some(true)
-            || item
-                .pointer("/backgroundSettings/enabled")
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
-            return false;
-        }
         if is_measure_value(item) {
             return false;
         }
@@ -4944,7 +4941,14 @@ fn simple_view_eligible_typed(
                     }
                 }
             }
-            dl_api::dto::PivotRole::Annotation => return false,
+            dl_api::dto::PivotRole::Annotation => {
+                if !matches!(
+                    item.role_spec.annotation_type.as_deref(),
+                    Some("color") | Some("background-color")
+                ) {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -5569,6 +5573,458 @@ fn typed_grand_totals_row_index(rows: &[RowView<'_>]) -> Option<usize> {
     None
 }
 
+/// `annotations_map` over the typed structure: pivot item id -> annotation type.
+fn typed_annotations_map(structure: &[dl_api::dto::PivotItem]) -> HashMap<i64, String> {
+    let mut map = HashMap::new();
+    for item in structure {
+        if item.role_spec.role != dl_api::dto::PivotRole::Annotation {
+            continue;
+        }
+        if let Some(annotation_type) = &item.role_spec.annotation_type {
+            map.insert(item.pivot_item_id, annotation_type.clone());
+        }
+    }
+    map
+}
+
+/// `get_annotation`: the value of the annotation triple of `annotation` type, if any.
+fn typed_get_annotation<'a>(
+    cell_vector: &'a [dl_api::dto::PivotCell],
+    annotations: &HashMap<i64, String>,
+    annotation: &str,
+) -> Option<&'a Value> {
+    cell_vector
+        .iter()
+        .find(|cell| annotations.get(&cell.2).map(String::as_str) == Some(annotation))
+        .map(|cell| &cell.0)
+}
+
+/// `color_annotation_value`: the numeric `color` annotation of a value cell.
+fn typed_color_annotation_value(
+    cell_vector: &[dl_api::dto::PivotCell],
+    annotations: &HashMap<i64, String>,
+) -> Option<f64> {
+    let value = typed_get_annotation(cell_vector, annotations, "color")?;
+    match value {
+        Value::Null => None,
+        Value::String(text) if text.is_empty() => None,
+        other => number_value(other),
+    }
+}
+
+/// `getValuesByField`: every value of a measure in the pivot rows, including its
+/// sub-total/grand-total values when `showBarsInTotals` is on.
+fn typed_pivot_values_by_field(
+    ctx: &TypedSimpleContext<'_>,
+    rows_data: &[dl_api::dto::PivotRow],
+) -> HashMap<String, Vec<Value>> {
+    let mut values: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in rows_data {
+        for row_value in &row.values {
+            let Some(cell_vector) = row_value.as_ref() else {
+                continue;
+            };
+            let Some(first) = cell_vector.first() else {
+                continue;
+            };
+            let Some((value, pivot_field)) = ctx.cell_identity(first) else {
+                continue;
+            };
+            let guid = pivot_field.id.as_str();
+            let is_total = pivot_field.role_spec.role == dl_query::Role::Total;
+            if is_total {
+                let show_in_totals = ctx
+                    .field_dict_get(guid)
+                    .filter(|item| {
+                        item.item
+                            .pointer("/barsSettings/enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .and_then(|item| {
+                        item.item
+                            .pointer("/barsSettings/showBarsInTotals")
+                            .and_then(Value::as_bool)
+                    })
+                    .unwrap_or(false);
+                if !show_in_totals {
+                    continue;
+                }
+            }
+            values.entry(guid.to_string()).or_default().push(value.clone());
+        }
+    }
+    values
+}
+
+/// `pivot_bars_by_field` over the typed field dictionary.
+fn typed_pivot_bars_by_field(
+    ctx: &TypedSimpleContext<'_>,
+    values_by_field: &HashMap<String, Vec<Value>>,
+) -> HashMap<String, PivotBars> {
+    let mut bars: HashMap<String, PivotBars> = HashMap::new();
+    for (key, item) in &ctx.field_dict {
+        if item
+            .item
+            .pointer("/barsSettings/enabled")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let Some(guid) = item.id() else {
+            continue;
+        };
+        let column_values = values_by_field.get(guid).cloned().unwrap_or_default();
+        let bars_settings = item
+            .item
+            .get("barsSettings")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        bars.insert(
+            key.to_string(),
+            PivotBars {
+                options: bar_view_options(&bars_settings, &column_values),
+                column_values,
+            },
+        );
+    }
+    bars
+}
+
+/// `field_backgrounds` over the typed field dictionary.
+fn typed_field_backgrounds(ctx: &TypedSimpleContext<'_>) -> HashMap<String, FieldBackground> {
+    let mut backgrounds = HashMap::new();
+    for (key, item) in &ctx.field_dict {
+        let Some(settings) = item.item.get("backgroundSettings").filter(|settings| {
+            settings
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        }) else {
+            continue;
+        };
+        backgrounds.insert(
+            key.to_string(),
+            FieldBackground {
+                color_field_guid: settings
+                    .get("colorFieldGuid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                is_continuous: settings
+                    .pointer("/settings/isContinuous")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                settings: settings.clone(),
+            },
+        );
+    }
+    backgrounds
+}
+
+/// `getBarSettingsValue` with the typed (actualized) field view.
+fn typed_bar_cell_settings(
+    field: SimpleField<'_>,
+    row_value: &Value,
+    bars: &PivotBars,
+    is_total_cell: bool,
+) -> (f64, String, Option<String>, bool) {
+    let bars_settings = field
+        .item
+        .get("barsSettings")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let color_settings = bars_settings
+        .pointer("/colorSettings/settings")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let color_type = bars_settings
+        .pointer("/colorSettings/colorType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let palette = color_settings
+        .get("palette")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let palette_colors = select_server_palette(palette, "default20");
+    let color_index = |key: &str| color_settings.get(key).and_then(Value::as_i64);
+    let color = |key: &str| color_settings.get(key).and_then(Value::as_str);
+    let bar_color = match color_type {
+        "one-color" => palette_color(&palette_colors, color_index("colorIndex"), color("color"), 0),
+        "two-color" => {
+            let positive = number_value(row_value).map(|number| number >= 0.0).unwrap_or(true);
+            if positive {
+                palette_color(&palette_colors, color_index("positiveColorIndex"), color("positiveColor"), 2)
+            } else {
+                palette_color(&palette_colors, color_index("negativeColorIndex"), color("negativeColor"), 1)
+            }
+        }
+        "gradient" => Some(bar_gradient_color(&color_settings, &bars.column_values, row_value))
+            .filter(|color| !color.is_empty()),
+        _ => None,
+    };
+    let format_options = simple_number_options(field);
+    let (number, formatted_value) = match number_value(row_value) {
+        Some(number) => (number, format_number(number, &format_options).unwrap_or_default()),
+        None => (0.0, js_string(row_value)),
+    };
+    let show_in_totals = bars_settings
+        .get("showBarsInTotals")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let show_bar = !is_total_cell || show_in_totals;
+    (number, formatted_value, bar_color, show_bar)
+}
+
+/// `colorizePivotTableByFieldBackgroundSettings` over the typed rows: the continuous or
+/// discrete field-background palette is resolved from the `background-color` annotation.
+fn typed_colorize_rows_by_field_background(
+    ctx: &TypedSimpleContext<'_>,
+    rows: &mut [RowView<'_>],
+    rows_data: &[dl_api::dto::PivotRow],
+    annotations: &HashMap<i64, String>,
+) {
+    let backgrounds = typed_field_backgrounds(ctx);
+    if backgrounds.is_empty() || rows_data.is_empty() {
+        return;
+    }
+    let mut continuous_values: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut discrete_colors: HashMap<String, HashMap<String, Option<String>>> = HashMap::new();
+    for row in rows_data {
+        for cell in &row.values {
+            let Some(cell_vector) = cell.as_ref() else {
+                continue;
+            };
+            let Some(first) = cell_vector.first() else {
+                continue;
+            };
+            let Some(dataset_field) = ctx.dataset_field_from_cell(first) else {
+                continue;
+            };
+            let Some(guid) = dataset_field.id() else {
+                continue;
+            };
+            let Some(background) = backgrounds.get(guid) else {
+                continue;
+            };
+            let Some(color_value) =
+                typed_get_annotation(cell_vector, annotations, "background-color")
+            else {
+                continue;
+            };
+            if background.is_continuous {
+                continuous_values
+                    .entry(background.color_field_guid.clone())
+                    .or_default()
+                    .insert(js_string(color_value));
+                continue;
+            }
+            discrete_colors
+                .entry(guid.to_string())
+                .or_default()
+                .insert(
+                    js_string(color_value),
+                    discrete_background_color(background, color_value),
+                );
+        }
+    }
+    let mut continuous: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (color_guid, values) in &continuous_values {
+        let Some(background) = backgrounds.values().find(|background| {
+            background.is_continuous && &background.color_field_guid == color_guid
+        }) else {
+            continue;
+        };
+        let gradient_state = background
+            .settings
+            .pointer("/settings/gradientState")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let null_as_zero =
+            gradient_state.get("nullMode").and_then(Value::as_str) == Some("as-0");
+        let numeric = |value: &str| -> Option<f64> {
+            if value == "null" {
+                if null_as_zero {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            } else {
+                number_value(&Value::String(value.to_string()))
+            }
+        };
+        let numbers: Vec<f64> = values.iter().filter_map(|value| numeric(value)).collect();
+        if numbers.is_empty() {
+            continue;
+        }
+        let min = numbers.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut map = HashMap::new();
+        for value in values {
+            let Some(number) = numeric(value) else {
+                continue;
+            };
+            if let Some(color) = gradient_background(number, &gradient_state, (min, max)) {
+                map.insert(value.clone(), color);
+            }
+        }
+        continuous.insert(color_guid.clone(), map);
+    }
+
+    let row_header_length = rows_data
+        .first()
+        .map(|row| row.header_with_info.cells.len())
+        .unwrap_or(0);
+    for (row_index, row) in rows.iter_mut().enumerate() {
+        if row_index >= rows_data.len() {
+            break;
+        }
+        for index in row_header_length..row.cells.len() {
+            let RowCell::Value(cell) = &mut row.cells[index] else {
+                continue;
+            };
+            if cell.is_total_cell {
+                continue;
+            }
+            let guid = cell.field_id.unwrap_or("");
+            let Some(background) = backgrounds.get(guid) else {
+                continue;
+            };
+            let color_key = typed_cell_value_to_json(&cell.color_key);
+            let color = if background.is_continuous {
+                continuous
+                    .get(&background.color_field_guid)
+                    .and_then(|map| map.get(&js_string(&color_key)))
+                    .cloned()
+            } else {
+                let mut color = discrete_colors
+                    .get(guid)
+                    .and_then(|map| map.get(&js_string(&color_key)))
+                    .cloned()
+                    .flatten();
+                if color.is_none() && background.color_field_guid == MEASURE_NAMES {
+                    color = ctx
+                        .field_dict_get(guid)
+                        .map(|field| field.fake_title_or_title())
+                        .and_then(|name| discrete_background_color(background, &json!(name)));
+                }
+                color
+            };
+            let Some(color) = color else {
+                continue;
+            };
+            let mut css = cell
+                .css_map
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| cell.css.to_map());
+            css.insert("color".to_string(), json!("#FFF"));
+            css.insert("backgroundColor".to_string(), json!(color));
+            cell.css_map = Some(Box::new(css));
+        }
+    }
+}
+
+/// `colorize_rows_by_color_field` over the typed rows: a gradient background from the
+/// numeric `color` annotation, across the whole value range of the table.
+fn typed_colorize_rows_by_color_field(
+    ctx: &TypedSimpleContext<'_>,
+    shared: &Value,
+    rows: &mut [RowView<'_>],
+    rows_data: &[dl_api::dto::PivotRow],
+    annotations: &HashMap<i64, String>,
+    colors: &[Value],
+) {
+    let filtered = colors
+        .iter()
+        .filter(|color| !is_measure_name(color))
+        .count();
+    if filtered == 0 || rows_data.is_empty() {
+        return;
+    }
+    let colors_config = shared
+        .get("colorsConfig")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut color_values_by_row: Vec<Vec<Option<f64>>> = Vec::new();
+    let mut flat: Vec<f64> = Vec::new();
+    for row in rows_data {
+        let mut row_values = Vec::new();
+        for cell in &row.values {
+            let Some(cell_vector) = cell.as_ref() else {
+                row_values.push(None);
+                continue;
+            };
+            match typed_color_annotation_value(cell_vector, annotations) {
+                Some(value) => {
+                    flat.push(value);
+                    row_values.push(Some(value));
+                }
+                None => row_values.push(None),
+            }
+        }
+        color_values_by_row.push(row_values);
+    }
+    let (min, max) = if flat.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (
+            flat.iter().copied().fold(f64::INFINITY, f64::min),
+            flat.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    let row_header_length = rows_data
+        .first()
+        .map(|row| row.header_with_info.cells.len())
+        .unwrap_or(0);
+    let null_mode = colors_config.get("nullMode").and_then(Value::as_str);
+    let nil_value = if null_mode == Some("as-0") {
+        Some(0.0)
+    } else {
+        None
+    };
+    for (row_index, row) in rows.iter_mut().enumerate() {
+        let Some(color_values) = color_values_by_row.get(row_index) else {
+            continue;
+        };
+        for cell_index in row_header_length..row.cells.len() {
+            let color_value = color_values
+                .get(cell_index - row_header_length)
+                .copied()
+                .flatten()
+                .or(nil_value);
+            let Some(color_value) = color_value else {
+                continue;
+            };
+            let RowCell::Value(cell) = &mut row.cells[cell_index] else {
+                continue;
+            };
+            if cell
+                .css_map
+                .as_deref()
+                .map(|css| css.contains_key("backgroundColor"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(background) = gradient_background(color_value, &colors_config, (min, max))
+            else {
+                continue;
+            };
+            let mut css = cell
+                .css_map
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| cell.css.to_map());
+            css.insert("backgroundColor".to_string(), json!(background));
+            css.insert("color".to_string(), json!("#FFF"));
+            css.insert("value".to_string(), json_number(color_value));
+            cell.css_map = Some(Box::new(css));
+        }
+    }
+}
+
 struct TypedSimpleViewBuilder<'a> {
     shared: &'a Value,
     response: &'a dl_api::dto::PivotResponse,
@@ -5621,6 +6077,20 @@ impl<'a> TypedSimpleViewBuilder<'a> {
         let columns = &pivot_data.columns_with_info;
         let is_totals_enabled = is_totals_enabled(shared);
         let header_totals = typed_header_totals_index_map(ctx, columns);
+        let annotations = typed_annotations_map(structure);
+        let has_bars = ctx.field_dict.values().any(|field| {
+            field
+                .item
+                .pointer("/barsSettings/enabled")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
+        let bars: HashMap<String, PivotBars> = if has_bars {
+            let values_by_field = typed_pivot_values_by_field(ctx, rows_data);
+            typed_pivot_bars_by_field(ctx, &values_by_field)
+        } else {
+            HashMap::new()
+        };
 
         // Sparkline column keys/ranges: only needed when the pipeline handed series in.
         let sparkline_columns: Option<(
@@ -5797,9 +6267,15 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     return Ok(None);
                 };
                 let is_totals_row_value = pivot_field.role_spec.role == dl_query::Role::Total;
+                let color_key = match typed_get_annotation(cell_vector, &annotations, "background-color")
+                {
+                    Some(annotation_value) => CellValue::Raw(annotation_value),
+                    None => CellValue::Raw(raw_value),
+                };
                 let mut output_value = CellValue::Raw(raw_value);
                 let mut cell_type = None;
                 let mut formatted = None;
+                let mut bar_overlay: Option<Box<BarCell>> = None;
                 if !raw_value.is_null() {
                     let field = dataset_field
                         .or_else(|| ctx.field_dict_get(pivot_field.id.as_str()));
@@ -5809,13 +6285,34 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         }
                         if field.is_number() {
                             cell_type = Some("number");
-                            let number = number_value(raw_value).unwrap_or(0.0);
-                            output_value = CellValue::Number(number);
-                            formatted = Some(simple_format_number(
-                                &mut self.number_formats,
-                                field,
-                                number,
-                            )?);
+                            let bars_for_field = field
+                                .id()
+                                .and_then(|guid| bars.get(guid))
+                                .or_else(|| field.title.and_then(|title| bars.get(title)));
+                            if let Some(bars_for_field) = bars_for_field {
+                                let (number, formatted_value, bar_color, show_bar) =
+                                    typed_bar_cell_settings(
+                                        field,
+                                        raw_value,
+                                        bars_for_field,
+                                        is_totals_row_value,
+                                    );
+                                output_value = CellValue::Number(number);
+                                formatted = Some(formatted_value);
+                                bar_overlay = Some(Box::new(BarCell {
+                                    show_bar,
+                                    bar_color,
+                                    options: bars_for_field.options.clone(),
+                                }));
+                            } else {
+                                let number = number_value(raw_value).unwrap_or(0.0);
+                                output_value = CellValue::Number(number);
+                                formatted = Some(simple_format_number(
+                                    &mut self.number_formats,
+                                    field,
+                                    number,
+                                )?);
+                            }
                         } else if field.is_date() {
                             cell_type = Some("date");
                             formatted = Some(format_date_value(
@@ -5851,7 +6348,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     id,
                     field_id: field_id_out,
                     value: output_value,
-                    color_key: CellValue::Raw(raw_value),
+                    color_key,
                     cell_type,
                     formatted_value: formatted,
                     sparkline,
@@ -5861,9 +6358,30 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         CellCss::Empty
                     },
                     is_total_cell: is_totals_row_value,
+                    css_map: None,
+                    bar: bar_overlay,
                 }));
             }
             rows.push(RowView { cells });
+        }
+
+        // Colors: the two overlays `generate_table_rows` applies before it returns
+        // (field background palette first, then the chart-wide color gradient).
+        if !annotations.is_empty() {
+            typed_colorize_rows_by_field_background(ctx, &mut rows, rows_data, &annotations);
+            let colors = shared
+                .get("colors")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            typed_colorize_rows_by_color_field(
+                ctx,
+                shared,
+                &mut rows,
+                rows_data,
+                &annotations,
+                colors,
+            );
         }
 
         // ---- head ---------------------------------------------------------------
@@ -8125,9 +8643,11 @@ mod pivot_forms_tests {
         );
         let value_body = serde_json::to_value(&typed).expect("value body");
 
-        // Colors on the shared config: the typed gate rejects it.
+        // Colors are typed now; `colorsConfig.nullMode: "as-0"` (hole cells get a
+        // background too) is the shape the typed view does not model: gate rejects.
         let mut colored = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
         colored["colors"] = json!([{"guid": "f_region", "title": "Region"}]);
+        colored["colorsConfig"] = json!({"nullMode": "as-0"});
         assert!(build_data_view_typed(&colored, &typed, None, "ru")
             .unwrap()
             .is_none());
@@ -8393,37 +8913,89 @@ mod pivot_forms_tests {
         assert!(legacy["rows"][0]["cells"][1]["type"].is_string());
     }
 
+    /// `barsSettings` on the typed path: one-color, two-color (palette indices), gradient
+    /// and a manual scale — the full cell metadata must equal `build_data`.
     #[test]
-    fn fast_path_falls_back_for_annotations_and_bars() {
-        // Totals are typed now (`totals_typed_fast_path_matches_legacy`); bars and the
-        // background annotation still keep the legacy builder.
-        // Bars.
-        let bars_shared = settings_shared(measure_with(
-            Some(json!({"enabled": true, "scale": {"mode": "auto"}})),
-            None,
-        ));
-        assert_typed_legacy_fallback(
-            &bars_shared,
-            &settings_response(
-                json!([settings_row("a", "10"), settings_row("b", "20")]),
+    fn bars_typed_fast_path_matches_legacy() {
+        let variants = [
+            json!({
+                "enabled": true, "showLabels": true, "scale": {"mode": "auto"},
+                "colorSettings": {"colorType": "one-color", "settings": {"color": "#00FF00"}},
+                "showBarsInTotals": false,
+            }),
+            json!({
+                "enabled": true, "showLabels": false, "scale": {"mode": "auto"},
+                "colorSettings": {"colorType": "two-color", "settings": {
+                    "positiveColorIndex": 2, "negativeColorIndex": 1
+                }},
+                "showBarsInTotals": false,
+            }),
+            json!({
+                "enabled": true, "scale": {"mode": "auto"},
+                "colorSettings": {"colorType": "gradient", "settings": {
+                    "gradientType": "2-point", "palette": "blue", "reversed": false,
+                    "thresholds": {"mode": "auto"}
+                }},
+                "showBarsInTotals": false,
+            }),
+            json!({
+                "enabled": true, "scale": {"mode": "manual", "settings": {"min": -10, "max": 20}},
+                "colorSettings": {"colorType": "one-color", "settings": {"color": "#FF0000"}},
+                "showBarsInTotals": true,
+            }),
+        ];
+        for (index, bars) in variants.into_iter().enumerate() {
+            let shared = settings_shared(measure_with(Some(bars), None));
+            let response = settings_response(
+                json!([settings_row("a", "10"), settings_row("b", "-5")]),
                 settings_fields(),
                 settings_structure(None),
-            ),
-            "ru",
-        );
-        // Background annotation.
-        let background_shared = settings_shared(measure_with(
+            );
+            let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+            let typed = typed_fixture(&response);
+            let data = build_data_view_typed(&shared, &typed, None, "ru")
+                .unwrap()
+                .unwrap_or_else(|| panic!("bars variant {index} must take the typed fast path"));
+            assert!(data.is_view());
+            assert_eq!(
+                serde_json::to_value(&data).unwrap(),
+                legacy,
+                "bars variant {index}"
+            );
+        }
+    }
+
+    /// Continuous and discrete `backgroundSettings`: annotation colorKey, the
+    /// gradient/palette `backgroundColor` and `color: #FFF` must equal `build_data`.
+    #[test]
+    fn background_colors_typed_fast_path_matches_legacy() {
+        let continuous = settings_shared(measure_with(
             None,
-            Some(json!({"enabled": true, "colorFieldGuid": "cf", "settings": {
-                "isContinuous": true, "paletteState": {}, "gradientState": {"gradientMode": "2-point"}
-            }})),
+            Some(json!({
+                "enabled": true,
+                "colorFieldGuid": "cf",
+                "settings": {
+                    "isContinuous": true,
+                    "paletteState": {},
+                    "gradientState": {
+                        "reversed": false,
+                        "gradientMode": "2-point",
+                        "thresholdsMode": "auto",
+                        "gradientPalette": "blue"
+                    }
+                }
+            })),
         ));
-        let background_response = settings_response(
+        let continuous_response = settings_response(
             json!([
                 {"header_with_info": {
                     "cells": [[["a", 0, 0]]],
                     "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
-                 "values": [[["10", 1, 1], ["0", 2, 5]]]}
+                 "values": [[["10", 1, 1], ["0", 2, 5]]]},
+                {"header_with_info": {
+                    "cells": [[["b", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["20", 1, 1], ["10", 2, 5]]]}
             ]),
             settings_fields(),
             settings_structure(Some(json!({
@@ -8431,7 +9003,111 @@ mod pivot_forms_tests {
                 "role_spec": {"role": "pivot_annotation", "annotation_type": "background-color"}
             }))),
         );
-        assert_typed_legacy_fallback(&background_shared, &background_response, "ru");
+        assert_fast_path_matches_legacy(
+            &continuous,
+            &json!({}),
+            &continuous_response,
+            "ru",
+        );
+
+        let discrete = settings_shared(measure_with(
+            None,
+            Some(json!({
+                "enabled": true,
+                "colorFieldGuid": "cf",
+                "settings": {
+                    "isContinuous": false,
+                    "paletteState": {"palette": "classic20", "mountedColors": {"a": "1", "b": "2"}},
+                    "gradientState": {}
+                }
+            })),
+        ));
+        let discrete_response = settings_response(
+            json!([
+                {"header_with_info": {
+                    "cells": [[["a", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["10", 1, 1], ["a", 2, 5]]]},
+                {"header_with_info": {
+                    "cells": [[["b", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["20", 1, 1], ["b", 2, 5]]]}
+            ]),
+            settings_fields(),
+            settings_structure(Some(json!({
+                "pivot_item_id": 5, "legend_item_ids": [2],
+                "role_spec": {"role": "pivot_annotation", "annotation_type": "background-color"}
+            }))),
+        );
+        assert_fast_path_matches_legacy(&discrete, &json!({}), &discrete_response, "ru");
+    }
+
+    /// Chart-wide `colors` with a `color` annotation: the numeric annotation drives a
+    /// gradient `backgroundColor` + `color: #FFF` + the css `value` (typed parity).
+    #[test]
+    fn color_annotation_gradient_typed_fast_path_matches_legacy() {
+        let mut shared = settings_shared(measure_with(None, None));
+        shared["colors"] = json!([{
+            "guid": "cf", "title": "cf", "type": "MEASURE", "data_type": "float"
+        }]);
+        shared["colorsConfig"] = json!({
+            "gradientMode": "2-point", "gradientPalette": "blue", "reversed": false
+        });
+        let response = settings_response(
+            json!([
+                {"header_with_info": {
+                    "cells": [[["a", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["10", 1, 1], ["0", 2, 5]]]},
+                {"header_with_info": {
+                    "cells": [[["b", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["20", 1, 1], ["10", 2, 5]]]}
+            ]),
+            settings_fields(),
+            settings_structure(Some(json!({
+                "pivot_item_id": 5, "legend_item_ids": [2],
+                "role_spec": {"role": "pivot_annotation", "annotation_type": "color"}
+            }))),
+        );
+        assert_fast_path_matches_legacy(&shared, &json!({}), &response, "ru");
+        let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        assert!(
+            data["rows"][0]["cells"][1]["css"]["backgroundColor"].is_string(),
+            "the color annotation must produce a gradient background: {}",
+            data["rows"][0]["cells"][1]
+        );
+    }
+
+    /// `colorsConfig.nullMode: "as-0"` would also style hole cells (empty `{"value": ""}`),
+    /// which the typed view does not model: the gate keeps this shape on the fallback.
+    #[test]
+    fn fast_path_falls_back_for_color_null_mode_as_zero() {
+        let mut shared = settings_shared(measure_with(None, None));
+        shared["colors"] = json!([{
+            "guid": "cf", "title": "cf", "type": "MEASURE", "data_type": "float"
+        }]);
+        shared["colorsConfig"] = json!({
+            "gradientMode": "2-point", "gradientPalette": "blue", "nullMode": "as-0"
+        });
+        let response = settings_response(
+            json!([
+                {"header_with_info": {
+                    "cells": [[["a", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["10", 1, 1], ["0", 2, 5]]]},
+                {"header_with_info": {
+                    "cells": [[["b", 0, 0]]],
+                    "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                 "values": [[["20", 1, 1], ["10", 2, 5]]]}
+            ]),
+            settings_fields(),
+            settings_structure(Some(json!({
+                "pivot_item_id": 5, "legend_item_ids": [2],
+                "role_spec": {"role": "pivot_annotation", "annotation_type": "color"}
+            }))),
+        );
+        assert_typed_legacy_fallback(&shared, &response, "ru");
     }
 
     /// The typed envelope has the same members and values as the legacy `json!` envelope
