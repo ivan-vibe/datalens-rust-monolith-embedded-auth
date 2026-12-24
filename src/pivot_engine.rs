@@ -8641,6 +8641,63 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
     }
 
+    /// A `tree_str` dimension on the rows (real data-api answer): the response carries the
+    /// JSON text of the tree path and the typed builder must match the legacy cells. The
+    /// backend-pivot-table preparer has no `treeNode`/`treeOffset` enrichment (that is a
+    /// flat-table feature), so tree fields are built like plain string dimensions.
+    #[test]
+    fn tree_fields_typed_fast_path_matches_legacy() {
+        use dl_api::dto::{FieldsItem, PivotRequest, PivotRole};
+        use dl_api::testing::{demo_dataset, pivot_item, pivot_spec};
+        use dl_core::{FieldRef, UserDataType};
+        use dl_query::Role;
+
+        let mut dataset = demo_dataset();
+        let mut tree = dataset
+            .fields
+            .iter()
+            .find(|field| field.guid == "f_region")
+            .expect("f_region")
+            .clone();
+        tree.guid = "f_tree".to_string();
+        tree.title = "Tree".to_string();
+        tree.data_type = Some(UserDataType::TreeStr);
+        tree.initial_data_type = Some(UserDataType::TreeStr);
+        dataset.fields.push(tree);
+
+        let request = PivotRequest {
+            fields: vec![
+                FieldsItem::new(FieldRef::id("f_tree"), Role::Row),
+                FieldsItem::new(FieldRef::id("f_sales"), Role::Measure),
+            ],
+            pivot: pivot_spec(vec![
+                pivot_item(vec![0], PivotRole::Row),
+                pivot_item(vec![1], PivotRole::Measure),
+            ]),
+            autofill_legend: true,
+            ..PivotRequest::default()
+        };
+        let typed = real_pivot_typed_response(
+            &dataset,
+            &request,
+            vec![
+                vec![Some("[\"Europe\", \"France\"]".into()), Some("42".into())],
+                vec![Some("[\"Europe\", \"Germany\"]".into()), Some("7".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let mut shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        shared["visualization"]["placeholders"][1]["items"][0]["guid"] = json!("f_tree");
+        shared["visualization"]["placeholders"][1]["items"][0]["title"] = json!("Tree");
+        shared["visualization"]["placeholders"][1]["items"][0]["data_type"] = json!("tree_str");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("tree fields must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
     /// Shared config with `Measure Names` on the rows: Region + Measure Names, two
     /// measures. `build_request` sends the pseudo field as `ref: {type: "measure_name"}`.
     fn measure_names_rows_shared() -> Value {
