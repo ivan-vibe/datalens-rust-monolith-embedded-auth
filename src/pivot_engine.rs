@@ -4733,15 +4733,13 @@ impl Serialize for PivotData<'_> {
     }
 }
 
-/// The shared-config half of the fast-path gate: no sub-totals, no colors, no hierarchies,
-/// no enabled bars/background and no `Measure Values` placeholder. `Measure Names`
-/// placeholders are allowed — the backend answers them with a `measure_name` column.
-/// Sparkline overlays are modeled by the view (`sparkline_overlay`); only option keys that
-/// would shadow a fixed value-cell field fall back to the legacy builder.
+/// The shared-config half of the fast-path gate: no colors, no hierarchies, no enabled
+/// bars/background and no `Measure Values` placeholder. `Measure Names` placeholders are
+/// allowed — the backend answers them with a `measure_name` column. Sparkline overlays
+/// are modeled by the view (`sparkline_overlay`; only option keys that would shadow a
+/// fixed value-cell field fall back), and totals plus nested column headers are part of
+/// the typed builder.
 fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
-    if is_totals_enabled(shared) {
-        return false;
-    }
     if let Some(sparklines) = sparklines {
         if !sparkline_options_supported(sparklines) {
             return false;
@@ -5400,6 +5398,177 @@ fn typed_build_head_level<'a>(
     Ok(head)
 }
 
+/// `isRowWithTotals`: any row-header cell points at a placeholder legend field.
+fn typed_is_row_with_totals(
+    ctx: &TypedSimpleContext<'_>,
+    header: &[dl_api::dto::PivotCellVector],
+) -> bool {
+    header.iter().any(|header_cell| {
+        header_cell
+            .as_ref()
+            .and_then(|cells| cells.first())
+            .and_then(|first| ctx.legend_fields.get(&first.1))
+            .map(|field| field.item_type == "placeholder")
+            .unwrap_or(false)
+    })
+}
+
+/// `headerTotalsIndexMap`: column indexes whose header cells contain a placeholder field.
+fn typed_header_totals_index_map(
+    ctx: &TypedSimpleContext<'_>,
+    columns: &[dl_api::dto::PivotHeaderWithInfo],
+) -> HashSet<usize> {
+    let mut map = HashSet::new();
+    for (index, column) in columns.iter().enumerate() {
+        let has_totals = column.cells.iter().any(|cell| {
+            cell.as_ref()
+                .and_then(|cells| cells.first())
+                .and_then(|first| ctx.legend_fields.get(&first.1))
+                .map(|field| field.item_type == "placeholder")
+                .unwrap_or(false)
+        });
+        if has_totals {
+            map.insert(index);
+        }
+    }
+    map
+}
+
+/// The `value` a typed cell serializes to (for the totals labels).
+fn typed_cell_value_to_json(cell: &CellValue<'_>) -> Value {
+    match cell {
+        CellValue::Raw(value) => (*value).clone(),
+        CellValue::Str(text) => Value::String(text.to_string()),
+        CellValue::Number(number) => {
+            if !number.is_finite() {
+                Value::Null
+            } else if number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
+                json!(*number as i64)
+            } else {
+                serde_json::Number::from_f64(*number)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null)
+            }
+        }
+    }
+}
+
+fn typed_row_cell_is_total(cell: &RowCell<'_>) -> bool {
+    match cell {
+        RowCell::Header(cell) => cell.is_total_cell,
+        RowCell::Value(cell) => cell.is_total_cell,
+        _ => false,
+    }
+}
+
+fn typed_row_cell_value(cell: &RowCell<'_>) -> Value {
+    match cell {
+        RowCell::Empty | RowCell::EmptyTotals => Value::String(String::new()),
+        RowCell::Header(cell) => typed_cell_value_to_json(&cell.value),
+        RowCell::Value(cell) => typed_cell_value_to_json(&cell.value),
+    }
+}
+
+fn typed_cell_is_empty_total(cell: &RowCell<'_>) -> bool {
+    let (is_total, value) = match cell {
+        RowCell::Header(cell) => (cell.is_total_cell, &cell.value),
+        RowCell::Value(cell) => (cell.is_total_cell, &cell.value),
+        _ => return false,
+    };
+    if !is_total {
+        return false;
+    }
+    match value {
+        CellValue::Str(text) => text.is_empty(),
+        CellValue::Raw(Value::String(text)) => text.is_empty(),
+        _ => false,
+    }
+}
+
+/// `setTotalsHeadersToHead`: the first total cell of a level is named `Total <parent>`;
+/// the walk continues into every non-total item's children.
+fn typed_set_totals_headers_to_head(
+    head: &mut [HeadCell<'_>],
+    total_title: &str,
+    parent_name: Option<&Value>,
+) {
+    for item in head.iter_mut() {
+        let HeadCell::Column(column) = item else {
+            continue;
+        };
+        if column.is_total_cell {
+            let name = match parent_name.filter(|parent| js_truthy(parent)) {
+                Some(parent) => {
+                    let parent = if is_markup_item(parent) {
+                        markup_to_raw_string(parent)
+                    } else {
+                        js_string(parent)
+                    };
+                    format!("{total_title} {parent}")
+                }
+                None => total_title.to_string(),
+            };
+            column.name = CellValue::Str(Cow::Owned(name));
+            return;
+        }
+        let child_name = typed_cell_value_to_json(&column.name);
+        if !column.sub.is_empty() {
+            typed_set_totals_headers_to_head(&mut column.sub, total_title, Some(&child_name));
+        }
+    }
+}
+
+/// `setTotalsHeaders` over the typed rows/head: the first empty total cell of a row is
+/// labelled `Total <previous value>` and becomes `type: "text"`.
+fn typed_set_totals_headers(rows: &mut [RowView<'_>], head: &mut [HeadCell<'_>], lang: &str) {
+    let total_title = label_total(lang);
+    typed_set_totals_headers_to_head(head, total_title, None);
+    for row in rows.iter_mut() {
+        let Some(index) = row.cells.iter().position(|cell| typed_cell_is_empty_total(cell)) else {
+            continue;
+        };
+        let value = match index.checked_sub(1).and_then(|previous| row.cells.get(previous)) {
+            Some(previous) => {
+                let previous_value = typed_row_cell_value(previous);
+                if is_markup_item(&previous_value) {
+                    // Markup cells already make the builder return `None`; keep the cell
+                    // untouched if one ever reaches this point.
+                    continue;
+                }
+                format!("{total_title} {}", js_string(&previous_value))
+            }
+            None => total_title.to_string(),
+        };
+        match &mut row.cells[index] {
+            RowCell::Header(cell) => {
+                cell.value = CellValue::Str(Cow::Owned(value));
+                cell.cell_type = Some("text");
+            }
+            RowCell::Value(cell) => {
+                cell.value = CellValue::Str(Cow::Owned(value));
+                cell.cell_type = Some("text");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `getGrandTotalsRowIndex`: totals are always the trailing rows.
+fn typed_grand_totals_row_index(rows: &[RowView<'_>]) -> Option<usize> {
+    let is_total = |row: &RowView<'_>| {
+        row.cells
+            .first()
+            .map(|cell| typed_row_cell_is_total(cell))
+            .unwrap_or(false)
+    };
+    for index in (0..rows.len()).rev() {
+        if index + 1 < rows.len() && is_total(&rows[index + 1]) && !is_total(&rows[index]) {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
 struct TypedSimpleViewBuilder<'a> {
     shared: &'a Value,
     response: &'a dl_api::dto::PivotResponse,
@@ -5407,6 +5576,7 @@ struct TypedSimpleViewBuilder<'a> {
     extra: &'a Value,
     number_formats: HashMap<usize, Value>,
     sparklines: Option<&'a PivotSparklines>,
+    lang: &'a str,
 }
 
 impl<'a> TypedSimpleViewBuilder<'a> {
@@ -5414,6 +5584,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
         shared: &'a Value,
         response: &'a dl_api::dto::PivotResponse,
         sparklines: Option<&'a PivotSparklines>,
+        lang: &'a str,
     ) -> Self {
         let ctx = TypedSimpleContext::new(shared, response);
         let extra = shared.get("extraSettings").unwrap_or(&Value::Null);
@@ -5424,6 +5595,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             extra,
             number_formats: HashMap::new(),
             sparklines,
+            lang,
         }
     }
 
@@ -5434,6 +5606,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
         let shared = self.shared;
         let ctx = &self.ctx;
         let sparklines = self.sparklines;
+        let lang = self.lang;
         let pivot_data = &response.pivot_data;
         let structure = response.pivot.structure.as_slice();
         let pivot_totals = pivot_sub_totals(shared);
@@ -5446,6 +5619,8 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             is_sort_by_role_allowed_typed(structure, &pivot_totals, "pivot_column");
         let rows_data = &pivot_data.rows;
         let columns = &pivot_data.columns_with_info;
+        let is_totals_enabled = is_totals_enabled(shared);
+        let header_totals = typed_header_totals_index_map(ctx, columns);
 
         // Sparkline column keys/ranges: only needed when the pipeline handed series in.
         let sparkline_columns: Option<(
@@ -5467,6 +5642,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             let header = &row_data.header_with_info.cells;
             let header_info = &row_data.header_with_info.header_info;
             let values = &row_data.values;
+            let is_totals_row = is_totals_enabled && typed_is_row_with_totals(ctx, header);
             let mut cells: Vec<RowCell<'a>> = Vec::with_capacity(header.len() + values.len());
             let mut header_parents: Vec<&'a Value> = Vec::with_capacity(header.len());
             let mut measure_guid: &'a str = "";
@@ -5511,6 +5687,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     return Ok(None);
                 }
 
+                let is_total_header = is_totals_row && raw_value.as_str() == Some("");
                 let id = match dataset_field.and_then(|field| field.id()) {
                     Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
                     None => Cow::Owned(format!("fieldId=__index={cell_id}")),
@@ -5551,10 +5728,18 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 let is_last_header = header_index == header.len() - 1;
                 let is_sorting_allowed =
                     is_sort_by_row_allowed && dataset_field.is_some() && is_last_header;
-                let mut css = CellCss::Empty;
+                let mut css = if is_total_header {
+                    CellCss::Totals
+                } else {
+                    CellCss::Empty
+                };
                 let mut sort = None;
                 if is_sorting_allowed {
-                    css = CellCss::Cursor;
+                    css = if is_total_header {
+                        CellCss::TotalsCursor
+                    } else {
+                        CellCss::Cursor
+                    };
                     if value.is_null() {
                         sort = Some(HeaderSort::NullMessage);
                     } else {
@@ -5585,12 +5770,17 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     field_id: field_id_out,
                     formatted_value: formatted,
                     sort,
+                    is_total_cell: is_total_header,
                 }));
             }
 
             for (value_index, value_cell) in values.iter().enumerate() {
                 let Some(cell_vector) = value_cell.as_ref() else {
-                    cells.push(RowCell::Empty);
+                    cells.push(if is_totals_row || header_totals.contains(&value_index) {
+                        RowCell::EmptyTotals
+                    } else {
+                        RowCell::Empty
+                    });
                     continue;
                 };
                 let Some(first_cell) = cell_vector.first() else {
@@ -5606,9 +5796,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 let Some((raw_value, pivot_field)) = ctx.cell_identity(first_cell) else {
                     return Ok(None);
                 };
-                if pivot_field.role_spec.role == dl_query::Role::Total {
-                    return Ok(None);
-                }
+                let is_totals_row_value = pivot_field.role_spec.role == dl_query::Role::Total;
                 let mut output_value = CellValue::Raw(raw_value);
                 let mut cell_type = None;
                 let mut formatted = None;
@@ -5639,22 +5827,24 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     }
                 }
                 let mut sparkline = None;
-                if let (Some(sparklines), Some(guid), Some(row_key)) =
-                    (sparklines, field_id_out, sparkline_row_key.as_deref())
-                {
-                    if let Some(series) = sparklines.by_field.get(guid) {
-                        let column_key = sparkline_columns
-                            .as_ref()
-                            .and_then(|(keys, _)| keys.get(value_index))
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        let column_range = sparkline_columns
-                            .as_ref()
-                            .and_then(|(_, ranges)| ranges.get(value_index).copied().flatten());
-                        sparkline = sparkline_overlay(
-                            series, guid, row_key, column_key, column_range,
-                        )
-                        .map(Box::new);
+                if !is_totals_row {
+                    if let (Some(sparklines), Some(guid), Some(row_key)) =
+                        (sparklines, field_id_out, sparkline_row_key.as_deref())
+                    {
+                        if let Some(series) = sparklines.by_field.get(guid) {
+                            let column_key = sparkline_columns
+                                .as_ref()
+                                .and_then(|(keys, _)| keys.get(value_index))
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let column_range = sparkline_columns
+                                .as_ref()
+                                .and_then(|(_, ranges)| ranges.get(value_index).copied().flatten());
+                            sparkline = sparkline_overlay(
+                                series, guid, row_key, column_key, column_range,
+                            )
+                            .map(Box::new);
+                        }
                     }
                 }
                 cells.push(RowCell::Value(ValueCell {
@@ -5665,6 +5855,12 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                     cell_type,
                     formatted_value: formatted,
                     sparkline,
+                    css: if is_totals_row_value {
+                        CellCss::Totals
+                    } else {
+                        CellCss::Empty
+                    },
+                    is_total_cell: is_totals_row_value,
                 }));
             }
             rows.push(RowView { cells });
@@ -5695,7 +5891,6 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             is_sort_by_column_allowed,
             field_order: Vec::new(),
         };
-        let is_totals_enabled = is_totals_enabled(shared);
         let mut head = typed_build_head_level(
             ctx,
             &mapped,
@@ -5798,11 +5993,15 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             });
         }
 
-        Ok(Some(PivotView {
-            head,
-            rows,
-            footer: Vec::new(),
-        }))
+        let mut footer: Vec<RowView<'a>> = Vec::new();
+        if is_totals_enabled {
+            typed_set_totals_headers(&mut rows, &mut head, lang);
+            if let Some(total_row_index) = typed_grand_totals_row_index(&rows) {
+                footer = rows.split_off(total_row_index);
+            }
+        }
+
+        Ok(Some(PivotView { head, rows, footer }))
     }
 }
 
@@ -5814,6 +6013,7 @@ pub fn build_data_view_typed<'a>(
     shared: &'a Value,
     response: &'a dl_api::dto::PivotResponse,
     sparklines: Option<&'a PivotSparklines>,
+    lang: &'a str,
 ) -> Result<Option<PivotData<'a>>, String> {
     let pivot_data = &response.pivot_data;
     if pivot_data.rows.is_empty() && pivot_data.columns_with_info.is_empty() {
@@ -5822,7 +6022,7 @@ pub fn build_data_view_typed<'a>(
     if !simple_view_eligible_typed(shared, response, sparklines) {
         return Ok(None);
     }
-    match TypedSimpleViewBuilder::new(shared, response, sparklines).build()? {
+    match TypedSimpleViewBuilder::new(shared, response, sparklines, lang).build()? {
         Some(view) => Ok(Some(PivotData::View(view))),
         None => Ok(None),
     }
@@ -6822,7 +7022,7 @@ mod pivot_forms_tests {
     fn assert_fast_path_matches_legacy(shared: &Value, params: &Value, response: &Value, lang: &str) {
         let legacy = build_data(shared, params, response, lang, None).expect("legacy data");
         let typed_response = typed_fixture(response);
-        let typed = build_data_view_typed(shared, &typed_response, None).expect("typed data");
+        let typed = build_data_view_typed(shared, &typed_response, None, "ru").expect("typed data");
         let typed = typed.expect("expected the typed fast path for the fixture");
         assert!(typed.is_view());
         let typed_value = serde_json::to_value(&typed).expect("serialize typed view");
@@ -6839,7 +7039,7 @@ mod pivot_forms_tests {
     fn assert_typed_legacy_fallback(shared: &Value, response: &Value, lang: &str) {
         let typed = typed_fixture(response);
         assert!(
-            build_data_view_typed(shared, &typed, None)
+            build_data_view_typed(shared, &typed, None, "ru")
                 .expect("data view")
                 .is_none(),
             "expected the legacy fallback for this fixture"
@@ -7022,7 +7222,7 @@ mod pivot_forms_tests {
             serde_json::from_value(response.clone()).expect("typed timing fixture");
         let typed = || {
             let start = Instant::now();
-            let value = build_data_view_typed(&shared, &typed_input, None)
+            let value = build_data_view_typed(&shared, &typed_input, None, "ru")
                 .unwrap()
                 .expect("typed fast path");
             assert!(value.is_view());
@@ -7071,7 +7271,7 @@ mod pivot_forms_tests {
         let typed = crate::bench_mock::parse_typed_pivot(&canned).expect("typed mock fixture");
         assert_eq!(typed.json_len, dl_api::json_len(&canned));
         let legacy = build_data(&shared, &json!({}), &canned, "ru", None).unwrap();
-        let data = build_data_view_typed(&shared, &typed, None)
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
             .unwrap()
             .expect("typed mock fast path");
         assert!(data.is_view());
@@ -7108,7 +7308,7 @@ mod pivot_forms_tests {
             let start = Instant::now();
             let body = cached_typed.clone();
             let size = body.json_len;
-            let data = build_data_view_typed(&shared, &body, None)
+            let data = build_data_view_typed(&shared, &body, None, "ru")
                 .unwrap()
                 .expect("typed mock fast path");
             assert!(data.is_view());
@@ -7304,7 +7504,7 @@ mod pivot_forms_tests {
         });
         let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let typed_response = typed_fixture(&response);
-        let typed = build_data_view_typed(&shared, &typed_response, None)
+        let typed = build_data_view_typed(&shared, &typed_response, None, "ru")
             .unwrap()
             .expect("empty typed response");
         assert!(typed.is_view());
@@ -7449,7 +7649,7 @@ mod pivot_forms_tests {
         let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
         let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let typed_response = typed_fixture(&response);
-        let typed = build_data_view_typed(&shared, &typed_response, None)
+        let typed = build_data_view_typed(&shared, &typed_response, None, "ru")
             .unwrap()
             .expect("the real data-api pivot response must take the fast path");
         assert!(typed.is_view());
@@ -7496,11 +7696,30 @@ mod pivot_forms_tests {
         ]);
         let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let typed_response = typed_fixture(&response);
-        let typed = build_data_view_typed(&shared, &typed_response, None)
+        let typed = build_data_view_typed(&shared, &typed_response, None, "ru")
             .unwrap()
             .expect("two measures behind Measure Names take the fast path");
         assert!(typed.is_view());
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
+    }
+
+    /// Totals: grand-total footer, total flags/styles, relabelled total headers, total
+    /// columns and nested Measure Names heads — the complete `totals_*` fixture (both
+    /// chart languages) must parse as a typed response and match `build_data`.
+    #[test]
+    fn totals_typed_fast_path_matches_legacy() {
+        let shared = totals_shared();
+        let response = totals_response();
+        let typed = typed_fixture(&response);
+        for lang in ["ru", "en"] {
+            let legacy = build_data(&shared, &json!({}), &response, lang, None).unwrap();
+            assert_eq!(legacy["footer"].as_array().map(Vec::len), Some(1));
+            let data = build_data_view_typed(&shared, &typed, None, lang)
+                .unwrap()
+                .expect("totals must take the typed fast path");
+            assert!(data.is_view());
+            assert_eq!(serde_json::to_value(&data).unwrap(), legacy, "lang {lang}");
+        }
     }
 
     /// The chart config of a two-level column axis: `Channel` on the rows, `Region` and
@@ -7613,7 +7832,7 @@ mod pivot_forms_tests {
             head.iter().any(|cell| cell.get("sub").is_some()),
             "legacy head must have a sub tree: {head:?}"
         );
-        let data = build_data_view_typed(&shared, &typed, None)
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
             .unwrap()
             .expect("nested columns must take the typed fast path");
         assert!(data.is_view());
@@ -7657,7 +7876,7 @@ mod pivot_forms_tests {
         let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
         let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
         let typed_response = typed_fixture(&response);
-        let typed = build_data_view_typed(&shared, &typed_response, None)
+        let typed = build_data_view_typed(&shared, &typed_response, None, "ru")
             .unwrap()
             .expect("an unused autofilled markup field must not block the fast path");
         assert!(typed.is_view());
@@ -7685,7 +7904,7 @@ mod pivot_forms_tests {
             }
         }
         let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
-        assert!(build_data_view_typed(&shared, &typed, None)
+        assert!(build_data_view_typed(&shared, &typed, None, "ru")
             .unwrap()
             .is_none());
         let value_body = serde_json::to_value(&typed).expect("value body");
@@ -7712,7 +7931,7 @@ mod pivot_forms_tests {
         let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
         let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
 
-        let typed_data = build_data_view_typed(&shared, &typed, None)
+        let typed_data = build_data_view_typed(&shared, &typed, None, "ru")
             .unwrap()
             .expect("typed input must take the fast path");
         assert!(typed_data.is_view());
@@ -7752,7 +7971,7 @@ mod pivot_forms_tests {
             ("f_calc", "Calc", "float"),
         ]);
         let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
-        let typed_data = build_data_view_typed(&shared, &typed, None)
+        let typed_data = build_data_view_typed(&shared, &typed, None, "ru")
             .unwrap()
             .expect("typed input with Measure Names columns must take the fast path");
         assert!(typed_data.is_view());
@@ -7768,15 +7987,15 @@ mod pivot_forms_tests {
             serde_json::from_value(value_body.clone()).expect("typed fixture");
         let shared = columned_shared();
         let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
-        let data = build_data_view_typed(&shared, &typed, None)
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
             .unwrap()
             .expect("typed flat-column fixture must take the fast path");
         assert!(data.is_view());
         assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
-    /// When the typed fast path does not apply (totals enabled, colors), the caller
-    /// materializes the Value body and the legacy builder still answers.
+    /// When the typed fast path does not apply (colors), the caller materializes the
+    /// Value body and the legacy builder still answers.
     #[test]
     fn typed_input_fallback_materializes_the_value_body() {
         use dl_api::testing::demo_dataset;
@@ -7795,19 +8014,10 @@ mod pivot_forms_tests {
         // Colors on the shared config: the typed gate rejects it.
         let mut colored = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
         colored["colors"] = json!([{"guid": "f_region", "title": "Region"}]);
-        assert!(build_data_view_typed(&colored, &typed, None)
+        assert!(build_data_view_typed(&colored, &typed, None, "ru")
             .unwrap()
             .is_none());
         build_data(&colored, &json!({}), &value_body, "ru", None).expect("legacy fallback");
-
-        // Sub-totals enabled on a placeholder: typed gate rejects, Value fallback answers.
-        let mut totals = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
-        totals["visualization"]["placeholders"][1]["items"][0]["subTotalsSettings"] =
-            json!({"enabled": true});
-        assert!(build_data_view_typed(&totals, &typed, None)
-            .unwrap()
-            .is_none());
-        build_data(&totals, &json!({}), &value_body, "ru", None).expect("legacy fallback");
 
     }
 
@@ -7981,7 +8191,7 @@ mod pivot_forms_tests {
         assert_eq!(sparkline_cell["value"], json!([7, 9]));
         assert!(sparkline_cell["formattedValue"].is_string());
 
-        let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines))
+        let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines), "ru")
             .unwrap()
             .expect("sparkline typed fast path");
         assert!(typed_data.is_view());
@@ -8016,7 +8226,7 @@ mod pivot_forms_tests {
 
         let typed: dl_api::dto::PivotResponse =
             serde_json::from_value(value_body.clone()).expect("typed fixture");
-        let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines))
+        let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines), "ru")
             .unwrap()
             .expect("sparkline typed fast path");
         assert!(typed_data.is_view());
@@ -8036,7 +8246,7 @@ mod pivot_forms_tests {
             legacy_unlimited["rows"][0]["cells"][1]["dates"],
             json!(["2024-02-15", "2024-02-01", "2024-01-15", "2024-01-01"])
         );
-        let typed_unlimited = build_data_view_typed(&shared, &typed, Some(&unlimited))
+        let typed_unlimited = build_data_view_typed(&shared, &typed, Some(&unlimited), "ru")
             .unwrap()
             .expect("unlimited sparkline typed fast path");
         assert!(typed_unlimited.is_view());
@@ -8063,16 +8273,16 @@ mod pivot_forms_tests {
             build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
         let typed: dl_api::dto::PivotResponse =
             serde_json::from_value(value_body.clone()).expect("typed fixture");
-        assert!(build_data_view_typed(&shared, &typed, Some(&sparklines))
+        assert!(build_data_view_typed(&shared, &typed, Some(&sparklines), "ru")
             .unwrap()
             .is_none());
         assert!(legacy["rows"][0]["cells"][1]["type"].is_string());
     }
 
     #[test]
-    fn fast_path_falls_back_for_totals_annotations_and_bars() {
-        // Totals: placeholder legends, total role and the footer are the legacy builder's job.
-        assert_typed_legacy_fallback(&totals_shared(), &totals_response(), "ru");
+    fn fast_path_falls_back_for_annotations_and_bars() {
+        // Totals are typed now (`totals_typed_fast_path_matches_legacy`); bars and the
+        // background annotation still keep the legacy builder.
         // Bars.
         let bars_shared = settings_shared(measure_with(
             Some(json!({"enabled": true, "scale": {"mode": "auto"}})),
@@ -8127,7 +8337,7 @@ mod pivot_forms_tests {
         let rev_id = json!("rev-1");
 
         let typed_response = typed_fixture(&response);
-        let data = build_data_view_typed(&shared, &typed_response, None)
+        let data = build_data_view_typed(&shared, &typed_response, None, "ru")
             .unwrap()
             .expect("typed fast path");
         assert!(data.is_view());

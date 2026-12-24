@@ -5674,7 +5674,7 @@ async fn run_rust_pivot(
     let mut typed_meta: Option<Value> = None;
     let data = match &fetched {
         PivotFetched::Typed { body, .. } => {
-            match crate::pivot_engine::build_data_view_typed(shared, body, sparklines.as_ref())
+            match crate::pivot_engine::build_data_view_typed(shared, body, sparklines.as_ref(), lang)
                 .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?
             {
                 Some(data) => {

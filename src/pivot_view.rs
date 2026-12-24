@@ -70,6 +70,8 @@ pub enum CellCss {
     Empty,
     Cursor,
     Totals,
+    /// Totals style plus the inline-sort pointer.
+    TotalsCursor,
 }
 
 /// `TABLE_TOTALS_BG` (`helpers/totals.ts`).
@@ -79,14 +81,19 @@ impl Serialize for CellCss {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(match self {
             Self::Empty => 0,
-            Self::Cursor | Self::Totals => 2,
+            Self::Cursor => 1,
+            Self::Totals => 2,
+            Self::TotalsCursor => 3,
         }))?;
         match self {
             Self::Empty => {}
             Self::Cursor => map.serialize_entry("cursor", "pointer")?,
-            Self::Totals => {
+            Self::Totals | Self::TotalsCursor => {
                 map.serialize_entry("background-color", TABLE_TOTALS_BG)?;
                 map.serialize_entry("font-weight", &500)?;
+                if matches!(self, Self::TotalsCursor) {
+                    map.serialize_entry("cursor", "pointer")?;
+                }
             }
         }
         map.end()
@@ -166,6 +173,7 @@ pub struct HeaderCell<'a> {
     pub field_id: Option<&'a str>,
     pub formatted_value: Option<String>,
     pub sort: Option<HeaderSort<'a>>,
+    pub is_total_cell: bool,
 }
 
 impl Serialize for HeaderCell<'_> {
@@ -174,7 +182,7 @@ impl Serialize for HeaderCell<'_> {
         map.serialize_entry("id", &self.id)?;
         map.serialize_entry("value", &self.value)?;
         map.serialize_entry("css", &self.css)?;
-        map.serialize_entry("isTotalCell", &false)?;
+        map.serialize_entry("isTotalCell", &self.is_total_cell)?;
         if let Some(cell_type) = self.cell_type {
             map.serialize_entry("type", cell_type)?;
         }
@@ -241,6 +249,8 @@ pub struct ValueCell<'a> {
     /// When present the cell is a sparkline: `type` becomes `"sparkline"`, `value` is the
     /// series, and `dates`/`secondary`/`secondaryDates` plus the view options are added.
     pub sparkline: Option<Box<SparklineCell<'a>>>,
+    pub css: CellCss,
+    pub is_total_cell: bool,
 }
 
 impl Serialize for ValueCell<'_> {
@@ -255,8 +265,8 @@ impl Serialize for ValueCell<'_> {
             None => map.serialize_entry("value", &self.value)?,
         }
         map.serialize_entry("colorKey", &self.color_key)?;
-        map.serialize_entry("isTotalCell", &false)?;
-        map.serialize_entry("css", &CellCss::Empty)?;
+        map.serialize_entry("isTotalCell", &self.is_total_cell)?;
+        map.serialize_entry("css", &self.css)?;
         match &self.sparkline {
             Some(_) => map.serialize_entry("type", "sparkline")?,
             None => {
@@ -285,7 +295,10 @@ impl Serialize for ValueCell<'_> {
 /// One cell of a pivot row: a hole (`{"value": ""}`), a row-dimension header or a value.
 #[derive(Debug, Clone)]
 pub enum RowCell<'a> {
+    /// `{"value": ""}`.
     Empty,
+    /// A hole in a totals row/column: `{"value": "", "css": <totals style>}`.
+    EmptyTotals,
     Header(HeaderCell<'a>),
     Value(ValueCell<'a>),
 }
@@ -296,6 +309,12 @@ impl Serialize for RowCell<'_> {
             Self::Empty => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("value", "")?;
+                map.end()
+            }
+            Self::EmptyTotals => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("value", "")?;
+                map.serialize_entry("css", &CellCss::Totals)?;
                 map.end()
             }
             Self::Header(cell) => cell.serialize(serializer),
