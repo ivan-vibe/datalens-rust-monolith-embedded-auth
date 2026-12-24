@@ -20,9 +20,10 @@
 //!
 //! The builders receive `&ResultBody` and read typed fields; the response
 //! envelope serializes once. No `Value` is created for the data-api body on the
-//! `/result` chart paths (table, metric, graph). The `/pivot` path is the only
-//! one that still needs the old JSON shape (`pivot_engine::build_data` is
-//! written against it); [`DataBody::to_value`] is that documented bridge.
+//! `/result` chart paths (table, metric, graph). The `/pivot` path reads the typed
+//! `PivotResponse` on its simple fast path (`pivot_engine::build_data_view_typed`);
+//! only the legacy `pivot_engine::build_data` fallback still needs the old JSON shape,
+//! and [`DataBody::to_value`] is that documented bridge.
 
 use std::fmt;
 

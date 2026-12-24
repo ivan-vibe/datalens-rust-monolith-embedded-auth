@@ -19,8 +19,9 @@
 //! Everything here is pure (no I/O, no V8): the caller fetches
 //! `GET /api/data/v2/datasets/{id}/fields` for the revision, posts the
 //! [`build_request`] body to `POST /api/data/v2/datasets/{id}/pivot`, then
-//! hands the decoded response to [`build_data_view`] (typed fast path for simple pivots,
-//! [`build_data`] fallback) / [`build_config`] / [`build_extra`] / [`write_envelope`].
+//! hands the decoded response to [`build_data_view_typed`] (the `/pivot` fast path on the
+//! typed `PivotResponse`), [`build_data_view`] (the `Value` fast path), [`build_data`]
+//! fallback / [`build_config`] / [`build_extra`] / [`write_envelope`].
 //!
 //! Supported subset (everything else returns `Err`, so the caller keeps the
 //! JavaScript fallback):
@@ -4609,7 +4610,7 @@ fn simple_view_eligible(
     response: &Value,
     sparklines: Option<&PivotSparklines>,
 ) -> bool {
-    if sparklines.is_some() || is_totals_enabled(shared) {
+    if !simple_view_shared_eligible(shared, sparklines) {
         return false;
     }
     let Some(structure_value) = response.pointer("/pivot/structure") else {
@@ -4698,6 +4699,33 @@ fn simple_view_eligible(
             _ => return false,
         }
     }
+    if let Some(columns) = response
+        .pointer("/pivot_data/columns_with_info")
+        .and_then(Value::as_array)
+    {
+        for column in columns {
+            // The fast path builds flat headers only; nested heads are the legacy job.
+            let levels = column
+                .get("cells")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if levels > 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The shared-config half of the fast-path gate: no sparklines, no sub-totals, no colors,
+/// no hierarchies, no enabled bars/background and no `Measure Values` placeholder.
+/// `Measure Names` placeholders are allowed — the backend answers them with a
+/// `measure_name` column.
+fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
+    if sparklines.is_some() || is_totals_enabled(shared) {
+        return false;
+    }
     if shared
         .get("colors")
         .and_then(Value::as_array)
@@ -4721,26 +4749,8 @@ fn simple_view_eligible(
         {
             return false;
         }
-        // `Measure Names` in the chart placeholders is allowed (the backend answers it
-        // with a `measure_name` column); `Measure Values` is not ported.
         if is_measure_value(item) {
             return false;
-        }
-    }
-    if let Some(columns) = response
-        .pointer("/pivot_data/columns_with_info")
-        .and_then(Value::as_array)
-    {
-        for column in columns {
-            // The fast path builds flat headers only; nested heads are the legacy job.
-            let levels = column
-                .get("cells")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
-            if levels > 1 {
-                return false;
-            }
         }
     }
     true
@@ -5511,6 +5521,737 @@ impl<'a> SimpleViewBuilder<'a> {
             footer: Vec::new(),
         }))
     }
+}
+
+/// Whether a typed data-api pivot response can be built as the simple view. Mirrors
+/// [`simple_view_eligible`] over the typed `PivotResponse`: only the legend items a
+/// row/column/measure structure item references are checked (autofilled `info` fields,
+/// the `measure_name`/`dimension_name` pseudo items and the patched `pivot_info` item
+/// are the real data-api shape, see `build_data_view_typed`).
+fn simple_view_eligible_typed(
+    shared: &Value,
+    response: &dl_api::dto::PivotResponse,
+    sparklines: Option<&PivotSparklines>,
+) -> bool {
+    if !simple_view_shared_eligible(shared, sparklines) {
+        return false;
+    }
+    for item in &response.pivot.structure {
+        let role = item.role_spec.role;
+        match role {
+            dl_api::dto::PivotRole::Row
+            | dl_api::dto::PivotRole::Column
+            | dl_api::dto::PivotRole::Measure => {
+                for legend_id in &item.legend_item_ids {
+                    let Some(field) = response
+                        .fields
+                        .iter()
+                        .find(|field| field.legend_item_id == *legend_id)
+                    else {
+                        return false;
+                    };
+                    if field.item_type == "measure_name" {
+                        // The backend's patched Measure Names column.
+                        if role != dl_api::dto::PivotRole::Column {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if !field.item_type.is_empty() && field.item_type != "field" {
+                        return false;
+                    }
+                    if field.role_spec.role == dl_query::Role::Total {
+                        return false;
+                    }
+                    if field.data_type == dl_core::UserDataType::Markup
+                        || is_tree_data_type(crate::typed_data::data_type_str(field.data_type))
+                    {
+                        return false;
+                    }
+                }
+            }
+            dl_api::dto::PivotRole::Info => {
+                for legend_id in &item.legend_item_ids {
+                    let Some(field) = response
+                        .fields
+                        .iter()
+                        .find(|field| field.legend_item_id == *legend_id)
+                    else {
+                        return false;
+                    };
+                    if !matches!(field.item_type.as_str(), "dimension_name" | "measure_name") {
+                        return false;
+                    }
+                }
+            }
+            dl_api::dto::PivotRole::Annotation => return false,
+        }
+    }
+    for column in &response.pivot_data.columns_with_info {
+        // The fast path builds flat headers only; nested heads are the legacy job.
+        if column.cells.len() > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// `is_sort_by_role_allowed` over the typed pivot structure.
+fn is_sort_by_role_allowed_typed(
+    structure: &[dl_api::dto::PivotItem],
+    pivot_totals: &Value,
+    role: &str,
+) -> bool {
+    let has_subtotals = |key: &str| -> bool {
+        pivot_totals
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items.iter().any(|item| {
+                    item.get("level").and_then(Value::as_i64).unwrap_or(0) > 0
+                })
+            })
+            .unwrap_or(false)
+    };
+    let has_row_subtotals = has_subtotals("rows");
+    let has_column_subtotals = has_subtotals("columns");
+    if (has_row_subtotals && role == "pivot_column")
+        || (has_column_subtotals && role == "pivot_row")
+    {
+        return false;
+    }
+    let measures = structure
+        .iter()
+        .filter(|item| item.role_spec.role == dl_api::dto::PivotRole::Measure)
+        .count();
+    if measures > 1 {
+        return structure.iter().any(|item| {
+            item.title == MEASURE_NAMES
+                && matches!(
+                    (item.role_spec.role, role),
+                    (dl_api::dto::PivotRole::Row, "pivot_row")
+                        | (dl_api::dto::PivotRole::Column, "pivot_column")
+                )
+        });
+    }
+    true
+}
+
+/// The typed twin of [`simple_sort_meta`] (`PivotHeaderInfo.sorting_direction` /
+/// `role_spec.role` instead of JSON strings).
+fn typed_sort_meta<'a>(
+    info: &dl_api::dto::PivotHeaderInfo,
+    path: Vec<&'a Value>,
+    measure_guid: &'a str,
+    field_order: Vec<Cow<'a, str>>,
+) -> SortMeta<'a> {
+    let role = match info.role_spec.role {
+        dl_api::dto::PivotHeaderRole::Data => "data",
+        dl_api::dto::PivotHeaderRole::Total => "total",
+    };
+    let current = info.sorting_direction.map(crate::typed_data::direction_str);
+    SortMeta {
+        role,
+        current,
+        next: get_sort_direction(current),
+        path,
+        measure_guid,
+        field_order,
+    }
+}
+
+/// Borrowing twin of [`SimpleContext`] over the typed `PivotResponse.fields`: the same
+/// `field_dict` (placeholder item + the legend's actualized data type/title) is kept,
+/// the legend lookups return the typed `LegendItem`s instead of copied JSON values.
+struct TypedSimpleContext<'a> {
+    legend_fields: HashMap<i64, &'a dl_api::dto::LegendItem>,
+    field_dict: HashMap<&'a str, SimpleField<'a>>,
+}
+
+impl<'a> TypedSimpleContext<'a> {
+    fn new(shared: &'a Value, response: &'a dl_api::dto::PivotResponse) -> Self {
+        let mut legend_fields: HashMap<i64, &'a dl_api::dto::LegendItem> = HashMap::new();
+        let mut id_to_title: HashMap<&'a str, &'a str> = HashMap::new();
+        let mut id_to_data_type: HashMap<&'a str, &'a str> = HashMap::new();
+        for field in &response.fields {
+            legend_fields.insert(field.legend_item_id, field);
+            id_to_title.insert(field.id.as_str(), field.title.as_str());
+            id_to_data_type.insert(
+                field.id.as_str(),
+                crate::typed_data::data_type_str(field.data_type),
+            );
+        }
+        let mut field_dict: HashMap<&'a str, SimpleField<'a>> = HashMap::new();
+        if let Some(placeholders) = shared
+            .pointer("/visualization/placeholders")
+            .and_then(Value::as_array)
+        {
+            for placeholder in placeholders {
+                let Some(items) = placeholder.get("items").and_then(Value::as_array) else {
+                    continue;
+                };
+                for item in items {
+                    let Some(guid) = field_id(item) else {
+                        continue;
+                    };
+                    let data_type = id_to_data_type
+                        .get(guid)
+                        .copied()
+                        .unwrap_or_else(|| field_data_type(item));
+                    let title = id_to_title
+                        .get(guid)
+                        .copied()
+                        .or_else(|| item.get("title").and_then(Value::as_str));
+                    let field = SimpleField {
+                        item,
+                        data_type,
+                        title,
+                    };
+                    field_dict.insert(guid, field);
+                    if let Some(title) = title {
+                        field_dict.insert(title, field);
+                    }
+                }
+            }
+        }
+        Self {
+            legend_fields,
+            field_dict,
+        }
+    }
+
+    fn field_dict_get(&self, key: &str) -> Option<SimpleField<'a>> {
+        self.field_dict.get(key).copied()
+    }
+
+    /// `dataset_field_from_cell`: the placeholder field addressed by a response cell.
+    fn dataset_field_from_cell(
+        &self,
+        cell: &'a dl_api::dto::PivotCell,
+    ) -> Option<SimpleField<'a>> {
+        let field = self.legend_fields.get(&cell.1)?;
+        if field.item_type == "measure_name" {
+            let guid = js_string(&cell.0)
+                .trim_start_matches("title-")
+                .to_string();
+            self.field_dict.get(guid.as_str()).copied()
+        } else {
+            self.field_dict.get(field.id.as_str()).copied()
+        }
+    }
+
+    /// `cell_identity` without the `Value` clones.
+    fn cell_identity(
+        &self,
+        cell: &'a dl_api::dto::PivotCell,
+    ) -> Option<(&'a Value, &'a dl_api::dto::LegendItem)> {
+        let field = self.legend_fields.get(&cell.1).copied()?;
+        Some((&cell.0, field))
+    }
+}
+
+struct TypedSimpleViewBuilder<'a> {
+    shared: &'a Value,
+    response: &'a dl_api::dto::PivotResponse,
+    ctx: TypedSimpleContext<'a>,
+    extra: &'a Value,
+    number_formats: HashMap<usize, Value>,
+}
+
+impl<'a> TypedSimpleViewBuilder<'a> {
+    fn new(shared: &'a Value, response: &'a dl_api::dto::PivotResponse) -> Self {
+        let ctx = TypedSimpleContext::new(shared, response);
+        let extra = shared.get("extraSettings").unwrap_or(&Value::Null);
+        Self {
+            shared,
+            response,
+            ctx,
+            extra,
+            number_formats: HashMap::new(),
+        }
+    }
+
+    /// The typed twin of [`SimpleViewBuilder::build`]. `None` means the shape is outside
+    /// the simple view — the caller materializes the `Value` body and takes the legacy
+    /// route.
+    fn build(mut self) -> Result<Option<PivotView<'a>>, String> {
+        let response = self.response;
+        let shared = self.shared;
+        let ctx = &self.ctx;
+        let pivot_data = &response.pivot_data;
+        let structure = response.pivot.structure.as_slice();
+        let pivot_totals = pivot_sub_totals(shared);
+        let is_inline_sort_enabled =
+            self.extra.get("pivotInlineSort").and_then(Value::as_str) != Some("off");
+        let is_sort_by_row_allowed =
+            is_sort_by_role_allowed_typed(structure, &pivot_totals, "pivot_row")
+                && is_inline_sort_enabled;
+        let is_sort_by_column_allowed =
+            is_sort_by_role_allowed_typed(structure, &pivot_totals, "pivot_column");
+        let rows_data = &pivot_data.rows;
+        let columns = &pivot_data.columns_with_info;
+
+        // ---- rows ---------------------------------------------------------------
+        let mut rows: Vec<RowView<'a>> = Vec::with_capacity(rows_data.len());
+        let mut cell_id: i64 = 0;
+        for row_data in rows_data {
+            let header = &row_data.header_with_info.cells;
+            let header_info = &row_data.header_with_info.header_info;
+            let values = &row_data.values;
+            let mut cells: Vec<RowCell<'a>> = Vec::with_capacity(header.len() + values.len());
+            let mut header_parents: Vec<&'a Value> = Vec::with_capacity(header.len());
+            let mut measure_guid: &'a str = "";
+            let mut field_order: Vec<Cow<'a, str>> = Vec::new();
+
+            for (header_index, header_value) in header.iter().enumerate() {
+                let Some(cell_vector) = header_value.as_ref() else {
+                    cells.push(RowCell::Empty);
+                    continue;
+                };
+                let Some(first_cell) = cell_vector.first() else {
+                    return Ok(None);
+                };
+                let dataset_field = ctx.dataset_field_from_cell(first_cell);
+                let is_measure = dataset_field.map(|field| field.is_measure()).unwrap_or(false);
+                if let Some(field) = dataset_field {
+                    if measure_guid.is_empty() && is_measure {
+                        measure_guid = field.id().unwrap_or("");
+                    }
+                    field_order.push(Cow::Borrowed(if is_measure {
+                        "measure_name"
+                    } else {
+                        field.id().unwrap_or("")
+                    }));
+                }
+                let raw_value = &first_cell.0;
+                if is_markup_item(raw_value)
+                    || dataset_field
+                        .map(|field| field.data_type == "markup")
+                        .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                let legend = first_cell.1;
+                if ctx
+                    .legend_fields
+                    .get(&legend)
+                    .map(|field| field.id.as_str())
+                    == Some(MEASURE_NAME_PSEUDO_ID)
+                {
+                    return Ok(None);
+                }
+
+                let id = match dataset_field.and_then(|field| field.id()) {
+                    Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
+                    None => Cow::Owned(format!("fieldId=__index={cell_id}")),
+                };
+                cell_id += 1;
+
+                let mut value = CellValue::Raw(raw_value);
+                let mut cell_type = None;
+                let mut field_id_out = None;
+                let mut formatted = None;
+                let metadata_field = ctx
+                    .legend_fields
+                    .get(&legend)
+                    .map(|field| field.id.as_str())
+                    .and_then(|key| ctx.field_dict_get(key));
+                if let Some(field) = metadata_field {
+                    if field.is_number() {
+                        cell_type = Some("number");
+                        field_id_out = field.id();
+                        if !raw_value.is_null() {
+                            let number = number_value(raw_value).unwrap_or(0.0);
+                            value = CellValue::Number(number);
+                            formatted = Some(simple_format_number(
+                                &mut self.number_formats,
+                                field,
+                                number,
+                            )?);
+                        }
+                    } else if field.is_date() && js_truthy(raw_value) {
+                        formatted = Some(format_date_value(
+                            field.data_type,
+                            raw_value,
+                            field.item.get("format").and_then(Value::as_str),
+                        )?);
+                    }
+                }
+
+                let is_last_header = header_index == header.len() - 1;
+                let is_sorting_allowed =
+                    is_sort_by_row_allowed && dataset_field.is_some() && is_last_header;
+                let mut css = CellCss::Empty;
+                let mut sort = None;
+                if is_sorting_allowed {
+                    css = CellCss::Cursor;
+                    if value.is_null() {
+                        sort = Some(HeaderSort::NullMessage);
+                    } else {
+                        let mut path = header_parents.clone();
+                        path.push(raw_value);
+                        let meta = typed_sort_meta(
+                            header_info,
+                            path,
+                            measure_guid,
+                            field_order.clone(),
+                        );
+                        let row_meta =
+                            serde_json::to_string(&meta).map_err(|error| error.to_string())?;
+                        sort = Some(HeaderSort::Params {
+                            direction: header_info
+                                .sorting_direction
+                                .map(crate::typed_data::direction_str),
+                            row_meta,
+                        });
+                    }
+                }
+                header_parents.push(raw_value);
+                cells.push(RowCell::Header(HeaderCell {
+                    id,
+                    value,
+                    css,
+                    cell_type,
+                    field_id: field_id_out,
+                    formatted_value: formatted,
+                    sort,
+                }));
+            }
+
+            for value_cell in values {
+                let Some(cell_vector) = value_cell.as_ref() else {
+                    cells.push(RowCell::Empty);
+                    continue;
+                };
+                let Some(first_cell) = cell_vector.first() else {
+                    return Ok(None);
+                };
+                let dataset_field = ctx.dataset_field_from_cell(first_cell);
+                let id = match dataset_field.and_then(|field| field.id()) {
+                    Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
+                    None => Cow::Owned(format!("fieldId=__index={cell_id}")),
+                };
+                let field_id_out = dataset_field.and_then(|field| field.id());
+                cell_id += 1;
+                let Some((raw_value, pivot_field)) = ctx.cell_identity(first_cell) else {
+                    return Ok(None);
+                };
+                if pivot_field.role_spec.role == dl_query::Role::Total {
+                    return Ok(None);
+                }
+                let mut output_value = CellValue::Raw(raw_value);
+                let mut cell_type = None;
+                let mut formatted = None;
+                if !raw_value.is_null() {
+                    let field = dataset_field
+                        .or_else(|| ctx.field_dict_get(pivot_field.id.as_str()));
+                    if let Some(field) = field {
+                        if field.data_type == "markup" {
+                            return Ok(None);
+                        }
+                        if field.is_number() {
+                            cell_type = Some("number");
+                            let number = number_value(raw_value).unwrap_or(0.0);
+                            output_value = CellValue::Number(number);
+                            formatted = Some(simple_format_number(
+                                &mut self.number_formats,
+                                field,
+                                number,
+                            )?);
+                        } else if field.is_date() {
+                            cell_type = Some("date");
+                            formatted = Some(format_date_value(
+                                field.data_type,
+                                raw_value,
+                                field.item.get("format").and_then(Value::as_str),
+                            )?);
+                        }
+                    }
+                }
+                cells.push(RowCell::Value(ValueCell {
+                    id,
+                    field_id: field_id_out,
+                    value: output_value,
+                    color_key: CellValue::Raw(raw_value),
+                    cell_type,
+                    formatted_value: formatted,
+                }));
+            }
+            rows.push(RowView { cells });
+        }
+
+        // ---- head ---------------------------------------------------------------
+        // `generate_table_head` numbers its cells independently of the row counter.
+        let mut cell_id: i64 = 0;
+        let measures: &'a [Value] = placeholder_items_ref(shared, "measures");
+        let row_headers_length = rows_data
+            .first()
+            .map(|row| row.header_with_info.cells.len())
+            .unwrap_or(0);
+        let row_values_length = rows_data
+            .first()
+            .map(|row| row.values.len())
+            .unwrap_or(0);
+        let single_empty_column = columns.len() == 1 && columns[0].cells.is_empty();
+        let line_header_length = if single_empty_column {
+            row_headers_length + row_values_length
+        } else {
+            row_headers_length
+        };
+
+        let mut head: Vec<HeadCell<'a>> = Vec::new();
+        let mut measure_guid: &'a str = "";
+        for column in columns {
+            let Some(level) = column.cells.first() else {
+                continue;
+            };
+            let Some(cell_data) = level.as_ref() else {
+                continue;
+            };
+            let Some(first_cell) = cell_data.first() else {
+                continue;
+            };
+            let value = &first_cell.0;
+            let legend = first_cell.1;
+            let field = ctx.legend_fields.get(&legend).copied();
+            let is_measure_name_item =
+                field.map(|field| field.id.as_str()) == Some(MEASURE_NAME_PSEUDO_ID);
+            let is_measure_name_column =
+                field.map(|field| field.item_type.as_str()) == Some("measure_name");
+            let field_guid: Cow<'a, str> = if is_measure_name_column {
+                Cow::Owned(
+                    js_string(value)
+                        .trim_start_matches("title-")
+                        .to_string(),
+                )
+            } else {
+                Cow::Borrowed(field.map(|field| field.id.as_str()).unwrap_or(""))
+            };
+            let dataset_field = ctx.field_dict_get(&field_guid);
+            let field_order_item: Cow<'a, str> =
+                if dataset_field.map(|field| field.is_measure()).unwrap_or(false) {
+                    if let Some(dataset_field) = dataset_field {
+                        measure_guid = dataset_field.id().unwrap_or("");
+                    }
+                    Cow::Borrowed("measure_name")
+                } else {
+                    Cow::Borrowed(dataset_field.and_then(|field| field.id()).unwrap_or(""))
+                };
+            let id = match dataset_field.and_then(|field| field.id()) {
+                Some(guid) => Cow::Owned(format!("fieldId={guid}__index={cell_id}")),
+                None => Cow::Owned(format!("fieldId=__index={cell_id}")),
+            };
+            cell_id += 1;
+
+            let custom = if is_sort_by_column_allowed {
+                Some(typed_sort_meta(
+                    &column.header_info,
+                    vec![value],
+                    measure_guid,
+                    vec![field_order_item.clone()],
+                ))
+            } else {
+                None
+            };
+
+            // `generated_head_cell` takes `measures.skip(index)` for a `Measure Names`
+            // column (the index is the position in the mapped column list), else the
+            // whole measures list — its first entry decides the header `type`.
+            let measures_for_item = if is_measure_name_column {
+                measures.get(head.len())
+            } else {
+                measures.first()
+            };
+            let measure_type = measures_for_item.and_then(cell_type_for_field);
+
+            let mut name = CellValue::Raw(value);
+            let mut formatted_name = None;
+            let mut sortable = true;
+            let mut width = None;
+            if let Some(dataset_field) = dataset_field {
+                let column_settings_key = if is_measure_name_item {
+                    field.map(|field| field.title.as_str()).unwrap_or("")
+                } else {
+                    field_guid.as_ref()
+                };
+                let column_settings = ctx
+                    .field_dict_get(column_settings_key)
+                    .and_then(|field| field.item.get("columnSettings"))
+                    .and_then(|settings| settings.get("column"));
+                width = column_width_value(column_settings);
+                if is_measure_name_item {
+                    let fake_title = dataset_field
+                        .item
+                        .get("fakeTitle")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    name = CellValue::Str(Cow::Owned(if fake_title.is_empty() {
+                        js_string(value)
+                    } else {
+                        fake_title.to_string()
+                    }));
+                } else if value.is_null() {
+                    formatted_name = Some(js_string(value));
+                    sortable = false;
+                } else if dataset_field.is_number() {
+                    let number = number_value(value).unwrap_or(0.0);
+                    formatted_name = Some(simple_format_number(
+                        &mut self.number_formats,
+                        dataset_field,
+                        number,
+                    )?);
+                } else if dataset_field.is_date() {
+                    name = CellValue::Str(Cow::Owned(format_date_value(
+                        dataset_field.data_type,
+                        value,
+                        dataset_field.item.get("format").and_then(Value::as_str),
+                    )?));
+                }
+            }
+            head.push(HeadCell::Column(ColumnHead {
+                id,
+                sortable,
+                name,
+                custom,
+                cell_type: measure_type,
+                width,
+                formatted_name,
+            }));
+        }
+
+        // Prepend the row-dimension placeholder cells (`lineHeaderLength`).
+        let use_group = line_header_length > 1;
+        if line_header_length > 0 {
+            let placeholder = HeadCell::Placeholder(PlaceholderHead { group: use_group });
+            let mut prefixed = Vec::with_capacity(line_header_length + head.len());
+            prefixed.extend((0..line_header_length).map(|_| placeholder.clone()));
+            prefixed.extend(head);
+            head = prefixed;
+        }
+
+        // Row-dimension headers patch the leading placeholders.
+        let row_dimension_headers = &pivot_data.row_dimension_headers;
+        if row_dimension_headers.len() > line_header_length {
+            return Ok(None);
+        }
+        let pinned = self
+            .extra
+            .get("pinnedColumns")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let rows_items: &'a [Value] = placeholder_items_ref(shared, "rows");
+        for (index, item) in row_dimension_headers.iter().enumerate() {
+            let Some(first) = item.as_ref().and_then(|vector| vector.first()) else {
+                continue;
+            };
+            let mut field_name = js_string(&first.0);
+            if let Some(rest) = field_name.strip_prefix("title-") {
+                field_name = rest.to_string();
+            }
+            let Some(field) = ctx.field_dict_get(&field_name) else {
+                continue;
+            };
+            let name = field.fake_title_or_title();
+            let width = column_width_value(
+                rows_items
+                    .get(index)
+                    .and_then(|item| item.get("columnSettings")),
+            );
+            let sortable = !field.is_measure_name();
+            let cell_type = simple_cell_type_for_field(field);
+            let field_guid = field.id();
+            let id = field_guid
+                .map(|guid| Cow::Owned(format!("fieldId={guid}__index={cell_id}")));
+            cell_id += 1;
+            let format = if cell_type == Some("date") {
+                Some(match field.item.get("format").and_then(Value::as_str) {
+                    Some(format) => Cow::Borrowed(format),
+                    None => Cow::Borrowed(
+                        if matches!(field.data_type, "datetime" | "genericdatetime") {
+                            DEFAULT_DATETIME_FORMAT
+                        } else {
+                            DEFAULT_DATE_FORMAT
+                        },
+                    ),
+                })
+            } else {
+                None
+            };
+            let hint = if field
+                .item
+                .pointer("/hintSettings/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                field.item.pointer("/hintSettings/text")
+            } else {
+                None
+            };
+            let Some(head_cell) = head.get_mut(index) else {
+                continue;
+            };
+            if !matches!(head_cell, HeadCell::Placeholder(_)) {
+                return Ok(None);
+            }
+            *head_cell = HeadCell::RowDimension(RowDimensionHead {
+                group: use_group,
+                name: Cow::Borrowed(name),
+                sortable,
+                width,
+                id,
+                cell_type,
+                field_id: field_guid,
+                format,
+                hint,
+                pinned: (index as i64) < pinned,
+            });
+        }
+
+        Ok(Some(PivotView {
+            head,
+            rows,
+            footer: Vec::new(),
+        }))
+    }
+}
+
+/// Typed-input twin of [`build_data_view`]: build the simple view straight from the
+/// data-api `PivotResponse` (no `serde_json::to_value` hop). `Ok(None)` means the fast
+/// path does not apply or the shape is outside the simple view — the caller then
+/// materializes the `Value` body and takes [`build_data_view`] / [`build_data`].
+pub fn build_data_view_typed<'a>(
+    shared: &'a Value,
+    response: &'a dl_api::dto::PivotResponse,
+    sparklines: Option<&PivotSparklines>,
+) -> Result<Option<PivotData<'a>>, String> {
+    let pivot_data = &response.pivot_data;
+    if pivot_data.rows.is_empty() && pivot_data.columns_with_info.is_empty() {
+        return Ok(Some(PivotData::View(PivotView::empty())));
+    }
+    if !simple_view_eligible_typed(shared, response, sparklines) {
+        return Ok(None);
+    }
+    match TypedSimpleViewBuilder::new(shared, response).build()? {
+        Some(view) => Ok(Some(PivotData::View(view))),
+        None => Ok(None),
+    }
+}
+
+/// The envelope's small metadata view of a typed pivot response: only the members
+/// `envelope_core` / `build_extra` read (`blocks`, `fields`, `data_export`).
+/// `pivot_data` (the bulk) stays out — the typed builder already produced `data`.
+pub fn typed_pivot_response_meta(
+    response: &dl_api::dto::PivotResponse,
+) -> Result<Value, String> {
+    let blocks = serde_json::to_value(&response.blocks).map_err(|error| error.to_string())?;
+    let fields = serde_json::to_value(&response.fields).map_err(|error| error.to_string())?;
+    let data_export =
+        serde_json::to_value(&response.data_export).map_err(|error| error.to_string())?;
+    Ok(json!({
+        "blocks": blocks,
+        "fields": fields,
+        "data_export": data_export,
+    }))
 }
 
 /// Build the serialized `config` member for a pivot table.
@@ -6497,9 +7238,12 @@ mod pivot_forms_tests {
     fn columned_response() -> Value {
         json!({
             "fields": [
-                {"legend_item_id": 0, "id": "month", "title": "month", "data_type": "string", "item_type": "field"},
-                {"legend_item_id": 1, "id": "metric", "title": "metric", "data_type": "string", "item_type": "field"},
-                {"legend_item_id": 2, "id": "m1", "title": "Orders", "data_type": "integer", "item_type": "field"}
+                {"legend_item_id": 0, "id": "month", "title": "month", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 1, "id": "metric", "title": "metric", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 2, "id": "m1", "title": "Orders", "data_type": "integer",
+                 "field_type": "MEASURE", "item_type": "field", "role_spec": {"role": "measure"}}
             ],
             "pivot": {"structure": [
                 {"pivot_item_id": 0, "legend_item_ids": [0],
@@ -6527,6 +7271,12 @@ mod pivot_forms_tests {
                         "header_info": {"sorting_direction": "desc", "role_spec": {"role": "data"}}},
                      "values": [[["30", 2, 2]], [["40", 2, 2]]]}
                 ]
+            },
+            "blocks": [],
+            "notifications": [],
+            "data_export": {
+                "background": {"allowed": false, "reason": null},
+                "basic": {"allowed": true, "reason": null}
             }
         })
     }
@@ -6585,9 +7335,12 @@ mod pivot_forms_tests {
             .collect();
         let response = json!({
             "fields": [
-                {"legend_item_id": 0, "id": "month", "title": "month", "data_type": "string", "item_type": "field"},
-                {"legend_item_id": 1, "id": "metric", "title": "metric", "data_type": "string", "item_type": "field"},
-                {"legend_item_id": 2, "id": "m1", "title": "Orders", "data_type": "integer", "item_type": "field"}
+                {"legend_item_id": 0, "id": "month", "title": "month", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 1, "id": "metric", "title": "metric", "data_type": "string",
+                 "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}},
+                {"legend_item_id": 2, "id": "m1", "title": "Orders", "data_type": "integer",
+                 "field_type": "MEASURE", "item_type": "field", "role_spec": {"role": "measure"}}
             ],
             "pivot": {"structure": [
                 {"pivot_item_id": 0, "legend_item_ids": [0],
@@ -6601,6 +7354,12 @@ mod pivot_forms_tests {
                 "columns_with_info": columns,
                 "row_dimension_headers": [[["metric", 1, 1]]],
                 "rows": rows
+            },
+            "blocks": [],
+            "notifications": [],
+            "data_export": {
+                "background": {"allowed": false, "reason": null},
+                "basic": {"allowed": true, "reason": null}
             }
         });
         let iterations = 20;
@@ -6635,6 +7394,45 @@ mod pivot_forms_tests {
         println!(
             "pivot 200x24 (4800 value cells): legacy {legacy_ms:.3} ms, typed {typed_ms:.3} ms, speedup {:.2}x",
             legacy_ms / typed_ms
+        );
+
+        // Typed input: the data-api `PivotResponse` is consumed directly. Compare with the
+        // old pipeline shape (to_value hop + Value fast path).
+        let typed_input: dl_api::dto::PivotResponse =
+            serde_json::from_value(response.clone()).expect("typed timing fixture");
+        let typed_view = || {
+            let start = Instant::now();
+            let value = build_data_view_typed(&shared, &typed_input, None)
+                .unwrap()
+                .expect("typed fast path");
+            assert!(value.is_view());
+            let bytes = serde_json::to_vec(&value).unwrap();
+            (start.elapsed(), bytes.len(), bytes)
+        };
+        let to_value = || {
+            let start = Instant::now();
+            let value = serde_json::to_value(&typed_input).unwrap();
+            (start.elapsed(), value)
+        };
+        let (_, typed_view_len, _) = typed_view();
+        assert_eq!(legacy_len, typed_view_len);
+        let mut typed_view_time = Duration::ZERO;
+        let mut to_value_time = Duration::ZERO;
+        for _ in 0..iterations {
+            let (elapsed, _, bytes) = typed_view();
+            black_box(bytes);
+            typed_view_time += elapsed;
+            let (elapsed, value) = to_value();
+            black_box(value);
+            to_value_time += elapsed;
+        }
+        let typed_view_ms = typed_view_time.as_secs_f64() * 1000.0 / iterations as f64;
+        let to_value_ms = to_value_time.as_secs_f64() * 1000.0 / iterations as f64;
+        let old_full_ms = to_value_ms + typed_ms;
+        println!(
+            "typed input 200x24: build+serialize {typed_view_ms:.3} ms; removed to_value hop {to_value_ms:.3} ms; \
+             old to_value+Value-view {old_full_ms:.3} ms -> typed {typed_view_ms:.3} ms ({:.2}x)",
+            old_full_ms / typed_view_ms
         );
     }
 
@@ -6839,18 +7637,25 @@ mod pivot_forms_tests {
         }
     }
 
+    fn real_pivot_typed_response(
+        dataset: &dl_core::Dataset,
+        request: &dl_api::dto::PivotRequest,
+        rows: Vec<Vec<Option<String>>>,
+    ) -> dl_api::dto::PivotResponse {
+        let service = dl_api::Service::new(
+            dl_api::executor::StaticExecutor::new(rows),
+            dl_query::Dialect::Postgres,
+        );
+        futures::executor::block_on(service.pivot(dataset, request)).expect("data-api pivot")
+    }
+
     fn real_pivot_response(
         dataset: &dl_core::Dataset,
         request: &dl_api::dto::PivotRequest,
         rows: Vec<Vec<Option<String>>>,
     ) -> Value {
-        let service = dl_api::Service::new(
-            dl_api::executor::StaticExecutor::new(rows),
-            dl_query::Dialect::Postgres,
-        );
-        let response =
-            futures::executor::block_on(service.pivot(dataset, request)).expect("data-api pivot");
-        serde_json::to_value(&response).expect("pivot response json")
+        serde_json::to_value(&real_pivot_typed_response(dataset, request, rows))
+            .expect("pivot response json")
     }
 
     /// A `dl_api::Service` `/pivot` answer (not a handmade fixture): `autofill_legend`
@@ -7011,6 +7816,154 @@ mod pivot_forms_tests {
             "an unused autofilled markup field must not block the fast path"
         );
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
+    }
+
+    /// The typed input of a real data-api answer builds the same view as the legacy
+    /// `Value` path (and as the old `Value` fast path).
+    #[test]
+    fn typed_input_matches_legacy_value_on_real_data_api_response() {
+        use dl_api::testing::demo_dataset;
+
+        let request = simple_pivot_request(&["f_sales"]);
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into())],
+                vec![Some("Asia".into()), Some("7".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+
+        let typed_data = build_data_view_typed(&shared, &typed, None)
+            .unwrap()
+            .expect("typed input must take the fast path");
+        assert!(typed_data.is_view());
+        assert_eq!(serde_json::to_value(&typed_data).unwrap(), legacy);
+
+        let value_data = build_data_view(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        assert!(value_data.is_view());
+        assert_eq!(serde_json::to_value(&value_data).unwrap(), legacy);
+    }
+
+    /// Typed input with Measure Names columns and an unused autofilled markup field.
+    #[test]
+    fn typed_input_measure_names_and_unused_markup_match_legacy() {
+        use dl_api::testing::demo_dataset;
+        use dl_core::UserDataType;
+
+        let mut dataset = demo_dataset();
+        let mut markup = dataset.fields[0].clone();
+        markup.guid = "f_markup".to_string();
+        markup.title = "Markup".to_string();
+        markup.data_type = Some(UserDataType::Markup);
+        markup.initial_data_type = Some(UserDataType::Markup);
+        dataset.fields.push(markup);
+
+        let request = simple_pivot_request(&["f_sales", "f_calc"]);
+        let typed = real_pivot_typed_response(
+            &dataset,
+            &request,
+            vec![
+                vec![
+                    Some("Europe".into()),
+                    Some("42".into()),
+                    Some("84".into()),
+                ],
+                vec![Some("Asia".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let shared = simple_pivot_shared(&[
+            ("f_sales", "Sales", "integer"),
+            ("f_calc", "Calc", "float"),
+        ]);
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let typed_data = build_data_view_typed(&shared, &typed, None)
+            .unwrap()
+            .expect("typed input with Measure Names columns must take the fast path");
+        assert!(typed_data.is_view());
+        assert_eq!(serde_json::to_value(&typed_data).unwrap(), legacy);
+    }
+
+    /// The synthetic flat-column fixture (sort metadata, number formats, width) also
+    /// round-trips through `dl_api::dto::PivotResponse` and takes the typed fast path.
+    #[test]
+    fn typed_input_flat_column_fixture_matches_legacy() {
+        let value_body = columned_response();
+        let typed: dl_api::dto::PivotResponse =
+            serde_json::from_value(value_body.clone()).expect("typed fixture");
+        let shared = columned_shared();
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None)
+            .unwrap()
+            .expect("typed flat-column fixture must take the fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// When the typed fast path does not apply (sparklines, totals enabled, colors), the
+    /// caller materializes the Value body and the legacy builder still answers.
+    #[test]
+    fn typed_input_fallback_materializes_the_value_body() {
+        use dl_api::testing::demo_dataset;
+
+        let request = simple_pivot_request(&["f_sales"]);
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into())],
+                vec![Some("Asia".into()), Some("7".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+
+        // Colors on the shared config: the typed gate rejects it.
+        let mut colored = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        colored["colors"] = json!([{"guid": "f_region", "title": "Region"}]);
+        assert!(build_data_view_typed(&colored, &typed, None)
+            .unwrap()
+            .is_none());
+        let colored_legacy = build_data(&colored, &json!({}), &value_body, "ru", None).unwrap();
+        let colored_data = build_data_view(&colored, &json!({}), &value_body, "ru", None).unwrap();
+        assert!(!colored_data.is_view());
+        assert_eq!(
+            serde_json::to_value(&colored_data).unwrap(),
+            colored_legacy
+        );
+
+        // Sub-totals enabled on a placeholder: typed gate rejects, Value fallback answers.
+        let mut totals = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        totals["visualization"]["placeholders"][1]["items"][0]["subTotalsSettings"] =
+            json!({"enabled": true});
+        assert!(build_data_view_typed(&totals, &typed, None)
+            .unwrap()
+            .is_none());
+        let totals_legacy = build_data(&totals, &json!({}), &value_body, "ru", None).unwrap();
+        let totals_data = build_data_view(&totals, &json!({}), &value_body, "ru", None).unwrap();
+        assert!(!totals_data.is_view());
+        assert_eq!(serde_json::to_value(&totals_data).unwrap(), totals_legacy);
+
+        // Sparklines present: typed gate rejects; the materialized Value still answers.
+        let shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        let sparklines = PivotSparklines {
+            by_field: HashMap::new(),
+        };
+        assert!(build_data_view_typed(&shared, &typed, Some(&sparklines))
+            .unwrap()
+            .is_none());
+        let sparkline_legacy =
+            build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+        let sparkline_data =
+            build_data_view(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+        assert!(!sparkline_data.is_view());
+        assert_eq!(
+            serde_json::to_value(&sparkline_data).unwrap(),
+            sparkline_legacy
+        );
     }
 
     #[test]

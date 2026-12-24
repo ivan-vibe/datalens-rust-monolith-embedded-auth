@@ -5517,48 +5517,126 @@ async fn run_rust_pivot(
         crate::pivot_engine::build_request(shared, &params, dataset, &revision, &dataset_fields)
             .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot request: {message}")))?;
     let fetch_started = std::time::Instant::now();
-    let outcome = crate::data_direct::pivot(
-        &state.http,
-        &state.data_api,
-        &scope.headers,
-        dataset,
-        &request_body,
-    )
-    .await
-    .map_err(|(status, message)| (status, format!("pivot data-api: {message}")))?;
-    let status = outcome.status;
-    let size = outcome.json_len;
-    let body = outcome.body;
-    if !status.is_success() {
-        return Err(data_fetch_error(
-            &source_key_for(dataset),
-            status.as_u16(),
-            &request_body,
-            &body,
-        ));
+    // Typed in-process data-api answer: keep the `PivotResponse` so the simple pivot is
+    // built without the `serde_json::to_value` hop (the body is materialized as a `Value`
+    // only when the fast path does not apply). HTTP/mock transports keep the JSON body.
+    enum PivotFetched {
+        Typed {
+            status: StatusCode,
+            size: u64,
+            body: dl_api::dto::PivotResponse,
+        },
+        Json {
+            status: StatusCode,
+            size: u64,
+            body: Value,
+        },
     }
+    let fetched = if crate::data_direct::installed() && !crate::bench_mock::enabled() {
+        match crate::data_direct::pivot_typed(
+            &state.http,
+            &state.data_api,
+            &scope.headers,
+            dataset,
+            &request_body,
+        )
+        .await
+        .map_err(|(status, message)| (status, format!("pivot data-api: {message}")))?
+        {
+            crate::data_direct::TypedPivotResult::Ok(outcome) => {
+                let status = outcome.status;
+                if !status.is_success() {
+                    let body =
+                        serde_json::to_value(&outcome.body).unwrap_or_else(|_| json!({}));
+                    return Err(data_fetch_error(
+                        &source_key_for(dataset),
+                        status.as_u16(),
+                        &request_body,
+                        &body,
+                    ));
+                }
+                PivotFetched::Typed {
+                    status,
+                    size: outcome.json_len,
+                    body: outcome.body,
+                }
+            }
+            crate::data_direct::TypedPivotResult::Failed { status, body } => {
+                return Err(data_fetch_error(
+                    &source_key_for(dataset),
+                    status.as_u16(),
+                    &request_body,
+                    &body,
+                ));
+            }
+        }
+    } else {
+        let outcome = crate::data_direct::pivot(
+            &state.http,
+            &state.data_api,
+            &scope.headers,
+            dataset,
+            &request_body,
+        )
+        .await
+        .map_err(|(status, message)| (status, format!("pivot data-api: {message}")))?;
+        let status = outcome.status;
+        let body = outcome.body;
+        if !status.is_success() {
+            return Err(data_fetch_error(
+                &source_key_for(dataset),
+                status.as_u16(),
+                &request_body,
+                &body,
+            ));
+        }
+        PivotFetched::Json {
+            status,
+            size: outcome.json_len,
+            body,
+        }
+    };
+    let (status, size) = match &fetched {
+        PivotFetched::Typed { status, size, .. } => (*status, *size),
+        PivotFetched::Json { status, size, .. } => (*status, *size),
+    };
     // `js.ts:433-446,653-668`: backend pivot limits are cells and columns, checked on
     // the raw `pivot_data` before the table is built.
-    if let Some(pivot_data) = body.get("pivot_data") {
-        let rows = pivot_data
-            .get("rows")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
-        let values = pivot_data
-            .pointer("/rows/0/values")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
+    let limits = match &fetched {
+        PivotFetched::Typed { body, .. } => Some((
+            body.pivot_data.rows.len(),
+            body.pivot_data
+                .rows
+                .first()
+                .map(|row| row.values.len())
+                .unwrap_or(0),
+            body.pivot_data.columns.len(),
+        )),
+        PivotFetched::Json { body, .. } => body.get("pivot_data").map(|pivot_data| {
+            (
+                pivot_data
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                pivot_data
+                    .pointer("/rows/0/values")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+                pivot_data
+                    .get("columns")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0),
+            )
+        }),
+    };
+    if let Some((rows, values, columns)) = limits {
         let cells = rows * values;
         if cells > 100_000 {
             return Err(table_oversize(true, 100_000, cells));
         }
-        let columns = pivot_data
-            .get("columns")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
         if columns > 800 {
             return Err(table_oversize(false, 800, columns));
         }
@@ -5575,14 +5653,70 @@ async fn run_rust_pivot(
         shared,
     )
     .await;
-    let data = crate::pivot_engine::build_data_view(shared, &params, &body, lang, sparklines.as_ref())
-        .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?;
+    // Typed fast path straight from the `PivotResponse`; the Value body is materialized
+    // only when the simple view does not apply (the legacy builders then take over).
+    let mut materialized_body: Option<Value> = None;
+    let mut typed_meta: Option<Value> = None;
+    let data = match &fetched {
+        PivotFetched::Typed { body, .. } => {
+            match crate::pivot_engine::build_data_view_typed(shared, body, sparklines.as_ref())
+                .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?
+            {
+                Some(data) => {
+                    typed_meta = Some(
+                        crate::pivot_engine::typed_pivot_response_meta(body)
+                            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                    );
+                    data
+                }
+                None => {
+                    let value = serde_json::to_value(body)
+                        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                    materialized_body = Some(value);
+                    let value = materialized_body.as_ref().expect("just materialized");
+                    crate::pivot_engine::build_data_view(
+                        shared,
+                        &params,
+                        value,
+                        lang,
+                        sparklines.as_ref(),
+                    )
+                    .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?
+                }
+            }
+        }
+        PivotFetched::Json { body, .. } => crate::pivot_engine::build_data_view(
+            shared,
+            &params,
+            body,
+            lang,
+            sparklines.as_ref(),
+        )
+        .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot data: {message}")))?,
+    };
+    // The envelope/extra metadata (`blocks`, `fields`, `data_export`): the materialized
+    // body for the fallback / HTTP paths, or the small typed meta view on the fast path.
+    let response_meta: &Value = if let Some(meta) = &typed_meta {
+        meta
+    } else if let Some(body) = &materialized_body {
+        body
+    } else {
+        match &fetched {
+            PivotFetched::Json { body, .. } => body,
+            PivotFetched::Typed { .. } => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "pivot: typed response without a built body".to_string(),
+                ))
+            }
+        }
+    };
     let rows_length = data.rows_len();
     let config = crate::pivot_engine::build_config(shared, &params, rows_length)
         .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot config: {message}")))?;
     let mut extra = crate::pivot_engine::build_extra(
         shared,
-        &json!([{"id": dataset, "fields": body.get("fields").cloned().unwrap_or_else(|| json!([]))}]),
+        &json!([{"id": dataset, "fields": response_meta.get("fields").cloned().unwrap_or_else(|| json!([]))}]),
     );
     if let Some(scheme) = palette_scheme(state) {
         if let Some(map) = extra.as_object_mut() {
@@ -5604,7 +5738,7 @@ async fn run_rust_pivot(
         params: &params,
         dataset,
         request_body: &request_body,
-        response: &body,
+        response: response_meta,
         data: &data,
         config: &config,
         extra: &extra,

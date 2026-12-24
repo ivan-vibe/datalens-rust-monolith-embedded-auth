@@ -35,7 +35,7 @@ use std::time::Instant;
 use axum::http::{HeaderMap, StatusCode};
 use datalens_server::AppState as DataApiState;
 use dl_api::trace::{with_trace, Trace};
-use dl_api::{ApiError, DistinctRequest, PivotRequest, ResultRequest};
+use dl_api::{ApiError, DistinctRequest, PivotRequest, PivotResponse, ResultRequest};
 use dl_core::{Dataset, UserDataType};
 use dl_query::identity::{with_identity, Identity};
 use serde::de::DeserializeOwned;
@@ -1045,6 +1045,83 @@ pub async fn pivot(
             body: failure.body(),
             json_len: 0,
             data_export: None,
+        }),
+    }
+}
+
+/// One typed `/pivot` outcome: the data-api `PivotResponse` without the
+/// `serde_json::to_value` hop. The typed pivot builder reads it directly; only the
+/// fallback materializes a `Value` body.
+pub struct TypedPivotOutcome {
+    /// `200 OK` for a successful pivot answer.
+    pub status: StatusCode,
+    /// The typed pivot response (`fields`, `pivot`, `pivot_data`, ...).
+    pub body: PivotResponse,
+    /// Compact-JSON length the data-api measured when it finalized the body.
+    pub json_len: u64,
+}
+
+/// Result of [`pivot_typed`]: a typed success body, or the same `{code,message}` error
+/// body the HTTP transport returns.
+pub enum TypedPivotResult {
+    Ok(TypedPivotOutcome),
+    Failed { status: StatusCode, body: Value },
+}
+
+/// `POST /pivot` without the typed→`Value` conversion, for the pivot fast path.
+///
+/// Mirrors [`pivot`]'s typed in-process branch, but returns the data-api's typed
+/// `PivotResponse` instead of `serde_json::to_value(&response)`. Errors when the
+/// in-process typed data-api state is not installed — the mock/standalone transports
+/// keep using [`pivot`] and its JSON body.
+pub async fn pivot_typed(
+    _http: &Client,
+    _data_api: &str,
+    headers: &HeaderMap,
+    dataset: &str,
+    request: &Value,
+) -> Result<TypedPivotResult, (StatusCode, String)> {
+    let Some(state) = typed_state() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "typed data-api state is not installed".to_string(),
+        ));
+    };
+    let request = match decode_request::<PivotRequest>(request) {
+        Ok(request) => request,
+        Err(failure) => {
+            return Ok(TypedPivotResult::Failed {
+                status: failure.status_code(),
+                body: failure.body(),
+            })
+        }
+    };
+    let path = format!("/api/data/v2/datasets/{dataset}/pivot");
+    let direct = Arc::clone(&state);
+    let response = traced("POST", &path, async move {
+        with_scope(&state, headers, async move {
+            let mut request = request;
+            let dataset = match request.dataset.take() {
+                Some(dataset) => Arc::new(dataset),
+                None => direct.dataset(dataset).await?,
+            };
+            direct.service.pivot(&dataset, &request).await
+        })
+        .await
+    })
+    .await;
+    match response {
+        Ok(response) => {
+            let json_len = response.json_len;
+            Ok(TypedPivotResult::Ok(TypedPivotOutcome {
+                status: StatusCode::OK,
+                body: response,
+                json_len,
+            }))
+        }
+        Err(failure) => Ok(TypedPivotResult::Failed {
+            status: failure.status_code(),
+            body: failure.body(),
         }),
     }
 }
