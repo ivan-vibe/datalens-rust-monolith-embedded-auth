@@ -6753,15 +6753,9 @@ mod pivot_forms_tests {
         );
     }
 
-    /// Manual micro-benchmark: 200 rows x 24 columns simple pivot, legacy `Value` builder
-    /// vs the typed view (build + serialize to JSON bytes). Run with:
-    /// `cargo test --release pivot -- --ignored --nocapture measure_pivot_fast_path`.
-    #[test]
-    #[ignore = "manual measurement"]
-    fn measure_pivot_fast_path() {
-        use std::hint::black_box;
-        use std::time::{Duration, Instant};
-        let shared = columned_shared();
+    /// The 200 x 24 simple pivot used by the micro-benchmarks: a flat `month` column
+    /// dimension, a `metric` row dimension and one `Orders` measure (4800 value cells).
+    fn large_simple_pivot_response() -> Value {
         let columns: Vec<Value> = (0..24)
             .map(|column| {
                 json!({
@@ -6813,6 +6807,19 @@ mod pivot_forms_tests {
                 "basic": {"allowed": true, "reason": null}
             }
         });
+        response
+    }
+
+    /// Manual micro-benchmark: 200 rows x 24 columns simple pivot, legacy `Value` builder
+    /// vs the typed view (build + serialize to JSON bytes). Run with:
+    /// `cargo test --release pivot -- --ignored --nocapture measure_pivot_fast_path`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_pivot_fast_path() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let shared = columned_shared();
+        let response = large_simple_pivot_response();
         let iterations = 20;
         let legacy = || {
             let start = Instant::now();
@@ -6861,6 +6868,86 @@ mod pivot_forms_tests {
         println!(
             "pivot 200x24 (4800 value cells): legacy {legacy_ms:.3} ms, typed {typed_ms:.3} ms ({:.2}x); \
              removed to_value hop {to_value_ms:.3} ms",
+            legacy_ms / typed_ms
+        );
+    }
+
+    /// DB-free parity of the mock fixture route: the canned `Value` (as `DL_MOCK_INPROC`
+    /// serves it) parsed by `bench_mock::parse_typed_pivot` must give the same view as the
+    /// legacy builder over the canned `Value`.
+    #[test]
+    fn mock_pivot_fixture_parity_and_typed_parse() {
+        let shared = columned_shared();
+        let canned = large_simple_pivot_response();
+        let typed = crate::bench_mock::parse_typed_pivot(&canned).expect("typed mock fixture");
+        assert_eq!(typed.json_len, dl_api::json_len(&canned));
+        let legacy = build_data(&shared, &json!({}), &canned, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None)
+            .unwrap()
+            .expect("typed mock fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// DB-free benchmark of the `DL_MOCK_INPROC` pivot route: the canned `Value` fixture
+    /// is parsed once into `PivotResponse` (`bench_mock::parse_typed_pivot`, the same parse
+    /// `pivot_typed` caches); per request it compares the legacy mock route (clone Value +
+    /// json_len + build_data) with the typed route (clone PivotResponse +
+    /// build_data_view_typed). No DB / data-api is touched. Run with:
+    /// `cargo test --release pivot -- --include-ignored --nocapture measure_mock_pivot_fast_path`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_mock_pivot_fast_path() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let shared = columned_shared();
+        let canned = large_simple_pivot_response();
+        let cached_typed =
+            crate::bench_mock::parse_typed_pivot(&canned).expect("typed mock fixture");
+        assert_eq!(cached_typed.json_len, dl_api::json_len(&canned));
+
+        let iterations = 20;
+        let legacy_mock = || {
+            let start = Instant::now();
+            let body = canned.clone();
+            let size = dl_api::json_len(&body);
+            let data = build_data(&shared, &json!({}), &body, "ru", None).unwrap();
+            let bytes = serde_json::to_vec(&data).unwrap();
+            (start.elapsed(), size, bytes.len(), bytes)
+        };
+        let typed_mock = || {
+            let start = Instant::now();
+            let body = cached_typed.clone();
+            let size = body.json_len;
+            let data = build_data_view_typed(&shared, &body, None)
+                .unwrap()
+                .expect("typed mock fast path");
+            assert!(data.is_view());
+            let bytes = serde_json::to_vec(&data).unwrap();
+            (start.elapsed(), size, bytes.len(), bytes)
+        };
+        let (_, legacy_size, legacy_len, legacy_bytes) = legacy_mock();
+        let (_, typed_size, typed_len, typed_bytes) = typed_mock();
+        assert_eq!(legacy_size, typed_size);
+        assert_eq!(legacy_len, typed_len);
+        let legacy_value: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        let typed_value: Value = serde_json::from_slice(&typed_bytes).unwrap();
+        assert_eq!(legacy_value, typed_value, "mock typed vs legacy parity");
+
+        let mut legacy_time = Duration::ZERO;
+        let mut typed_time = Duration::ZERO;
+        for _ in 0..iterations {
+            let (elapsed, _, _, bytes) = legacy_mock();
+            black_box(bytes);
+            legacy_time += elapsed;
+            let (elapsed, _, _, bytes) = typed_mock();
+            black_box(bytes);
+            typed_time += elapsed;
+        }
+        let legacy_ms = legacy_time.as_secs_f64() * 1000.0 / iterations as f64;
+        let typed_ms = typed_time.as_secs_f64() * 1000.0 / iterations as f64;
+        println!(
+            "mock pivot 200x24 (4800 value cells, clone+size+build+serialize): legacy {legacy_ms:.3} ms, typed {typed_ms:.3} ms ({:.2}x)",
             legacy_ms / typed_ms
         );
     }

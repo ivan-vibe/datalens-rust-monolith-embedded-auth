@@ -5532,7 +5532,22 @@ async fn run_rust_pivot(
             body: Value,
         },
     }
-    let fetched = if crate::data_direct::installed() && !crate::bench_mock::enabled() {
+    // Bench mock (`DL_MOCK_INPROC`): when the canned `/pivot` body parses into the typed
+    // data-api DTO, take the same typed fast path as the in-process data-api (no DB, no
+    // data-api). Datasets whose fixture does not parse keep the JSON mock path.
+    let bench_typed = if crate::bench_mock::enabled() {
+        crate::bench_mock::pivot_typed(dataset)
+    } else {
+        None
+    };
+    let fetched = if let Some(body) = bench_typed {
+        let size = body.json_len;
+        PivotFetched::Typed {
+            status: StatusCode::OK,
+            size,
+            body,
+        }
+    } else if crate::data_direct::installed() && !crate::bench_mock::enabled() {
         match crate::data_direct::pivot_typed(
             &state.http,
             &state.data_api,
