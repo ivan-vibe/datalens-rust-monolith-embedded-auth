@@ -6476,8 +6476,12 @@ impl<'a> TypedSimpleViewBuilder<'a> {
 
         // Colors: the two overlays `generate_table_rows` applies before it returns
         // (field background palette first, then the chart-wide color gradient).
+        // Field backgrounds can resolve without annotations (`Measure Names` as
+        // `colorFieldGuid` paints from the measure name), so the background pass always
+        // runs (it early-returns when there are no backgrounds); the gradient pass
+        // still needs at least one annotation.
+        typed_colorize_rows_by_field_background(ctx, &mut rows, rows_data, &annotations);
         if !annotations.is_empty() {
-            typed_colorize_rows_by_field_background(ctx, &mut rows, rows_data, &annotations);
             let colors = shared
                 .get("colors")
                 .and_then(Value::as_array)
@@ -9328,6 +9332,106 @@ mod pivot_forms_tests {
             }))),
         );
         assert_fast_path_matches_legacy(&discrete, &json!({}), &discrete_response, "ru");
+    }
+
+    /// `backgroundSettings.colorFieldGuid == "Measure Names"`: the request adds no
+    /// `background-color` annotation for that field, so the structure's annotation list is
+    /// empty; the legacy builder still paints the cell from the measure name. The typed
+    /// fast path must run the field-background pass without annotations too.
+    #[test]
+    fn measure_names_background_colors_typed_fast_path_matches_legacy() {
+        let background = json!({
+            "enabled": true,
+            "colorFieldGuid": "Measure Names",
+            "settings": {
+                "isContinuous": false,
+                "paletteState": {
+                    "palette": "classic20",
+                    "mountedColors": {"Orders": "1", "Sales": "2"}
+                },
+                "gradientState": {}
+            }
+        });
+        let shared = json!({
+            "visualization": {
+                "id": "pivotTable",
+                "placeholders": [
+                    {"id": "pivot-table-columns", "items": [
+                        {"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}
+                    ]},
+                    {"id": "rows", "items": [
+                        {"guid": "metric", "title": "metric", "type": "DIMENSION", "data_type": "string"}
+                    ]},
+                    {"id": "measures", "items": [
+                        {"guid": "m1", "title": "Orders", "type": "MEASURE", "data_type": "integer",
+                         "backgroundSettings": background.clone()},
+                        {"guid": "m2", "title": "Sales", "type": "MEASURE", "data_type": "float",
+                         "backgroundSettings": background}
+                    ]}
+                ]
+            },
+            "datasetsIds": ["ds"],
+            "colors": [],
+            "extraSettings": {},
+            "datasetsPartialFields": [[]]
+        });
+        let response = json!({
+            "fields": [
+                {"legend_item_id": 0, "id": "__@measure_name__", "title": "Measure Names",
+                 "data_type": "string", "item_type": "measure_name"},
+                {"legend_item_id": 1, "id": "metric", "title": "metric",
+                 "data_type": "string", "item_type": "field"},
+                {"legend_item_id": 2, "id": "m1", "title": "Orders",
+                 "data_type": "integer", "item_type": "field"},
+                {"legend_item_id": 3, "id": "m2", "title": "Sales",
+                 "data_type": "float", "item_type": "field"}
+            ],
+            "pivot": {"structure": [
+                {"pivot_item_id": 0, "legend_item_ids": [0],
+                 "role_spec": {"role": "pivot_column", "direction": "asc"}, "title": "Measure Names"},
+                {"pivot_item_id": 1, "legend_item_ids": [1],
+                 "role_spec": {"role": "pivot_row", "direction": "asc"}, "title": "metric"},
+                {"pivot_item_id": 2, "legend_item_ids": [2],
+                 "role_spec": {"role": "pivot_measure"}, "title": "Orders"},
+                {"pivot_item_id": 3, "legend_item_ids": [3],
+                 "role_spec": {"role": "pivot_measure"}, "title": "Sales"}
+            ]},
+            "pivot_data": {
+                "columns_with_info": [
+                    {"cells": [[["Orders", 0, 0]]],
+                     "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                    {"cells": [[["Sales", 0, 0]]],
+                     "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}}
+                ],
+                "row_dimension_headers": [[["metric", 1, 1]]],
+                "rows": [
+                    {"header_with_info": {
+                        "cells": [[["a", 1, 1]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                     "values": [[["10", 2, 2]], [["12.5", 3, 3]]]},
+                    {"header_with_info": {
+                        "cells": [[["b", 1, 1]]],
+                        "header_info": {"sorting_direction": null, "role_spec": {"role": "data"}}},
+                     "values": [[["20", 2, 2]], [["7.5", 3, 3]]]}
+                ]
+            },
+            "blocks": [],
+            "notifications": [],
+            "data_export": {
+                "background": {"allowed": false, "reason": null},
+                "basic": {"allowed": true, "reason": null}
+            }
+        });
+        // The fixture must really exercise the branch: with no annotation items the legacy
+        // builder paints both measure-name value cells from the measure name.
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        for column in 1..=2 {
+            assert!(
+                legacy["rows"][0]["cells"][column]["css"]["backgroundColor"].is_string(),
+                "legacy did not paint Measure Names column {column}: {legacy}"
+            );
+        }
+        assert_fast_path_matches_legacy(&shared, &json!({}), &response, "ru");
     }
 
     /// Chart-wide `colors` with a `color` annotation: the numeric annotation drives a
