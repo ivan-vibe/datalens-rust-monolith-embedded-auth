@@ -23,7 +23,7 @@
 //! mod gravity_tree;
 //! // pipeline.rs -> run_rust_graph
 //! "treemap" => crate::gravity_tree::prepare(shared, params, &datasets),
-//! "treemap" => crate::gravity_tree::finish(&prepared, &fetched, &state.default_color_palette),
+//! "treemap" => crate::gravity_tree::finish(&mut prepared, &fetched, &state.default_color_palette),
 //! ```
 //!
 //! Ported scope: 1–3 string dimensions, exactly one numeric measure, at most one colour field
@@ -408,7 +408,7 @@ pub(crate) fn build_config(config: &Value, params: &Value) -> Value {
 
 /// Build the Gravity treemap `data`/`config`/`sources` for one data-api response.
 pub fn finish(
-    prepared: &GraphPrepared,
+    prepared: &mut GraphPrepared,
     fetched: &[GraphFetched],
     default_palette_id: &str,
 ) -> Result<GraphFinished, String> {
@@ -417,7 +417,7 @@ pub fn finish(
 
 /// [`finish`] with the request user language (used by `finishRunRaw`'s `localize`).
 pub fn finish_with_lang(
-    prepared: &GraphPrepared,
+    prepared: &mut GraphPrepared,
     fetched: &[GraphFetched],
     default_palette_id: &str,
     lang: &str,
@@ -434,7 +434,7 @@ pub fn finish_with_lang(
     let data = build_treemap_data(&prepared.config, &merged, lang, default_palette_id)?;
     let config = build_config(&prepared.config, &prepared.params);
     let mut sources = Map::new();
-    for (request, response) in prepared.requests.iter().zip(fetched.iter()) {
+    for (request, response) in prepared.requests.iter_mut().zip(fetched.iter()) {
         let mut source = Map::new();
         source.insert("sourceId".to_string(), json!(request.key));
         source.insert("sourceType".to_string(), json!("bi_datasets"));
@@ -442,7 +442,7 @@ pub fn finish_with_lang(
         source.insert("latency".to_string(), json!(response.latency));
         source.insert("size".to_string(), json!(response.size));
         source.insert("datasetId".to_string(), json!(request.dataset));
-        source.insert("data".to_string(), request.body.clone());
+        source.insert("data".to_string(), std::mem::take(&mut request.body));
         sources.insert(request.key.clone(), Value::Object(source));
     }
     Ok(GraphFinished {
@@ -461,7 +461,7 @@ pub fn run(
     fetched: &[(String, Value, u16, f64, u64, Option<Value>)],
     default_palette_id: &str,
 ) -> Result<(GraphPrepared, GraphFinished), String> {
-    let prepared = prepare(shared, params, datasets)?;
+    let mut prepared = prepare(shared, params, datasets)?;
     let mut responses = Vec::with_capacity(fetched.len());
     for (key, body, status, latency, size, data_export) in fetched {
         responses.push(GraphFetched {
@@ -479,6 +479,12 @@ pub fn run(
             data_export: data_export.clone(),
         });
     }
-    let finished = finish_with_lang(&prepared, &responses, default_palette_id, "en")?;
+    // `finish` moves the request bodies into `sources`; `run` returns the prepared requests to
+    // its harness callers, so keep the bodies those callers passed in.
+    let request_bodies: Vec<Value> = prepared.requests.iter().map(|request| request.body.clone()).collect();
+    let finished = finish_with_lang(&mut prepared, &responses, default_palette_id, "en")?;
+    for (request, body) in prepared.requests.iter_mut().zip(request_bodies) {
+        request.body = body;
+    }
     Ok((prepared, finished))
 }

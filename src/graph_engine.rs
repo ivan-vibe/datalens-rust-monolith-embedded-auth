@@ -3002,12 +3002,13 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
     let config = context.config;
     let placeholders = context.placeholders;
     let common = context.common;
-    let visualization = config.get("visualization").cloned().unwrap_or_else(|| json!({}));
+    let no_visualization = json!({});
+    let visualization = config.get("visualization").unwrap_or(&no_visualization);
     let layer_id = s(context.layer, "id").to_string();
-    let visualization_id = if visualizations_with_layers(&visualization) {
+    let visualization_id = if visualizations_with_layers(visualization) {
         layer_id.clone()
     } else {
-        s(&visualization, "id").to_string()
+        s(visualization, "id").to_string()
     };
     let is_bar_x = matches!(visualization_id.as_str(), "column" | "column100p");
     if !matches!(
@@ -3026,8 +3027,6 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
     } else {
         array(config, "sort")
     };
-    let extra = config.get("extraSettings").cloned().unwrap_or_else(|| json!({}));
-
     let x_placeholder = find_placeholder(placeholders, "x")
         .ok_or_else(|| "graph: x placeholder is missing".to_string())?;
     let x = array(x_placeholder, "items").first().cloned();
@@ -3532,7 +3531,7 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
                         item,
                         color_item.as_ref().unwrap(),
                         &formatted_text,
-                        &visualization,
+                        visualization,
                     ));
                 }
                 let _ = (color_value_string, shape_value_string);
@@ -3878,22 +3877,41 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
         } else {
             get_axis_nulls_settings(&nulls_value, &visualization_id)
         };
+        // The numeric-x formatting does not depend on the point; the old code rebuilt it inside
+        // the category loop (a formatting clone + ui_settings parse per point).
+        let x_formatting = if is_x_category_axis {
+            None
+        } else {
+            x.as_ref()
+                .filter(|field| is_numerical_data_type(data_type(field)))
+                .map(|field| {
+                    let formatting = get_format_options(field);
+                    let emit = if is_bar_x {
+                        formatting
+                            .as_object()
+                            .map(|map| !map.is_empty())
+                            .unwrap_or(false)
+                    } else {
+                        formatting.is_object()
+                    };
+                    (formatting, emit)
+                })
+        };
         let mut points: Vec<Value> = Vec::new();
         for (index, category) in categories.iter().enumerate() {
             let key = match category {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
+                Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                other => std::borrow::Cow::Owned(other.to_string()),
             };
-            let raw = line.data.get(&key);
-            let mut value = raw.map(|point| point.value.clone()).unwrap_or(Value::Null);
-            if raw.is_none() && nulls == "as-0" {
-                value = json!(0);
-            }
+            let raw = line.data.get(key.as_ref());
             if !is_x_category_axis && raw.is_none() && (is_bar_x || nulls == "connect") {
                 continue;
             }
-            let y = match &value {
-                Value::Number(_) => value.clone(),
+            // Build `y` straight from the draft: the old code cloned `point.value` first and
+            // cloned that temporary again for the point.
+            let y = match raw {
+                Some(point) if point.value.is_number() => point.value.clone(),
+                _ if raw.is_none() && nulls == "as-0" => json!(0),
                 _ => Value::Null,
             };
             let mut point = Map::new();
@@ -3919,28 +3937,16 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
                     );
                 }
             }
-            if !is_x_category_axis {
-                if let Some(x_field) = &x {
-                    if is_numerical_data_type(data_type(x_field)) {
-                        let formatting = get_format_options(x_field);
-                        let emit = if is_bar_x {
-                            formatting.as_object().map(|map| !map.is_empty()).unwrap_or(false)
-                        } else {
-                            formatting.is_object()
-                        };
-                        if emit {
-                            let number = number_value(category).unwrap_or(0.0);
-                            point.insert(
-                                "xFormatted".to_string(),
-                                json!(format_number_chartkit(number, &formatting)),
-                            );
-                        }
-                    }
-                }
+            if let Some((formatting, true)) = &x_formatting {
+                let number = number_value(category).unwrap_or(0.0);
+                point.insert(
+                    "xFormatted".to_string(),
+                    json!(format_number_chartkit(number, formatting)),
+                );
             }
             let label_value = line
                 .labels
-                .get(&key)
+                .get(key.as_ref())
                 .cloned()
                 .unwrap_or_else(|| json!(""));
             point.insert("label".to_string(), label_value);
@@ -4118,7 +4124,7 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
         context.default_palette_id,
     );
     if visualization_id == "line" {
-        let shapes_config = if visualizations_with_layers(&visualization) {
+        let shapes_config = if visualizations_with_layers(visualization) {
             common.get("shapesConfig").cloned().unwrap_or_else(|| json!({}))
         } else {
             config.get("shapesConfig").cloned().unwrap_or_else(|| json!({}))
@@ -4143,7 +4149,6 @@ fn build_layer_data(context: &mut LayerContext<'_>, response: &Value) -> Result<
             .collect();
         result.insert("categories".to_string(), Value::Array(formatted));
     }
-    let _ = extra;
     Ok(Value::Object(result))
 }
 
@@ -4893,8 +4898,9 @@ fn layer_key_suffix(key: &str) -> &str {
 }
 
 pub fn build_data(config: &Value, fetched: &[GraphFetched], default_palette_id: &str) -> Result<Value, String> {
-    let visualization = config.get("visualization").cloned().unwrap_or_else(|| json!({}));
-    let layers = array(&visualization, "layers").to_vec();
+    let no_visualization = json!({});
+    let visualization = config.get("visualization").unwrap_or(&no_visualization);
+    let layers = array(visualization, "layers");
     let mut used_colors: Vec<String> = Vec::new();
     if layers.is_empty() {
         if fetched.is_empty() {
@@ -4904,33 +4910,25 @@ pub fn build_data(config: &Value, fetched: &[GraphFetched], default_palette_id: 
         // A single dataset is passed through untouched: `mergeData` is an identity there and
         // the exact wire shape (legend ids included) is what the goldens pin.
         let response = if sources.len() == 1 {
-            sources[0].body.clone()
+            std::borrow::Cow::Borrowed(&sources[0].body)
         } else {
-            merge_responses(config, &sources)?
+            std::borrow::Cow::Owned(merge_responses(config, &sources)?)
         };
-        let placeholders = array(&visualization, "placeholders").to_vec();
-        let common = json!({
-            "colors": array(config, "colors"),
-            "colorsConfig": config.get("colorsConfig").cloned().unwrap_or_else(|| json!({})),
-            "sort": array(config, "sort"),
-            "labels": array(config, "labels"),
-            "tooltips": array(config, "tooltips"),
-            "shapes": array(config, "shapes"),
-            "segments": array(config, "segments"),
-        });
-        let layer = json!({"id": s(&visualization, "id")});
+        let placeholders = array(visualization, "placeholders");
+        let layer = json!({"id": s(visualization, "id")});
         let mut context = LayerContext {
             config,
             layer: &layer,
-            placeholders: &placeholders,
-            common: &common,
+            placeholders,
+            // For a single-layer chart the builder reads the same config-level keys.
+            common: config,
             used_colors: &mut used_colors,
             default_palette_id,
         };
         return build_layer_data(&mut context, &response);
     }
     let mut results: Vec<Value> = Vec::new();
-    for layer in layers.iter() {
+    for layer in layers {
         let layer_id = layer
             .pointer("/layerSettings/id")
             .and_then(Value::as_str)
@@ -4943,23 +4941,24 @@ pub fn build_data(config: &Value, fetched: &[GraphFetched], default_palette_id: 
             return Err(format!("graph: no fetched source for layer {layer_id}"));
         }
         let response = if sources.len() == 1 {
-            sources[0].body.clone()
+            std::borrow::Cow::Borrowed(&sources[0].body)
         } else {
-            merge_responses(config, &sources)?
+            std::borrow::Cow::Owned(merge_responses(config, &sources)?)
         };
-        let placeholders = array(layer, "placeholders").to_vec();
-        let common = layer.get("commonPlaceholders").cloned().unwrap_or_else(|| json!({}));
+        let placeholders = array(layer, "placeholders");
+        let no_common = json!({});
+        let common = layer.get("commonPlaceholders").unwrap_or(&no_common);
         let mut context = LayerContext {
             config,
             layer,
-            placeholders: &placeholders,
-            common: &common,
+            placeholders,
+            common,
             used_colors: &mut used_colors,
             default_palette_id,
         };
         let mut layer_data = build_layer_data(&mut context, &response)?;
         if let Some(graphs) = layer_data.get_mut("graphs").and_then(Value::as_array_mut) {
-            extend_combined_graphs(graphs, layer, &layers);
+            extend_combined_graphs(graphs, layer, layers);
         }
         results.push(layer_data);
     }
@@ -4969,7 +4968,9 @@ pub fn build_data(config: &Value, fetched: &[GraphFetched], default_palette_id: 
 }
 
 /// Finished config: base config + `userConfigOverride`, and the end-of-pipeline pieces.
-pub fn finish(prepared: &GraphPrepared, fetched: &[GraphFetched], default_palette_id: &str) -> Result<GraphFinished, String> {
+/// Takes the prepared request bodies: `sources.<id>.data` reuses them instead of deep-cloning
+/// every request body (the prepared requests are spent after this call).
+pub fn finish(prepared: &mut GraphPrepared, fetched: &[GraphFetched], default_palette_id: &str) -> Result<GraphFinished, String> {
     // Borrow the prepared config: the old `prepared.config.clone()` deep-copied the whole
     // wizard config (all placeholders, axes, formatting) on every graph request.
     let config = &prepared.config;
@@ -4997,11 +4998,11 @@ pub fn finish(prepared: &GraphPrepared, fetched: &[GraphFetched], default_palett
         output_config["drillDown"] = Value::Object(drill_down);
     }
     let data = build_data(config, fetched, default_palette_id)?;
-    let graphs = data.get("graphs").cloned().unwrap_or_else(|| json!([]));
-    let library = build_library(config, &graphs)?;
+    let no_graphs = Value::Array(Vec::new());
+    let library = build_library(config, data.get("graphs").unwrap_or(&no_graphs))?;
     let mut sources = Map::new();
     let mut data_export = Value::Null;
-    for (request, response) in prepared.requests.iter().zip(fetched.iter()) {
+    for (request, response) in prepared.requests.iter_mut().zip(fetched.iter()) {
         let mut source = Map::new();
         source.insert("sourceId".to_string(), json!(request.key));
         source.insert("sourceType".to_string(), json!("bi_datasets"));
@@ -5009,7 +5010,7 @@ pub fn finish(prepared: &GraphPrepared, fetched: &[GraphFetched], default_palett
         source.insert("latency".to_string(), json!(response.latency));
         source.insert("size".to_string(), json!(response.size));
         source.insert("datasetId".to_string(), json!(request.dataset));
-        source.insert("data".to_string(), request.body.clone());
+        source.insert("data".to_string(), std::mem::take(&mut request.body));
         // `ChartEditor.setDataSourceInfo(key, {query})`: the SQL inspector reads the
         // concatenated `blocks[].query` of the data-api answer.
         let query = response
@@ -5050,7 +5051,7 @@ pub fn run(
     fetched: &[(String, Value, u16, f64, u64, Option<Value>)],
     default_palette_id: &str,
 ) -> Result<(GraphPrepared, GraphFinished), String> {
-    let prepared = prepare(shared, params, datasets)?;
+    let mut prepared = prepare(shared, params, datasets)?;
     let mut responses = Vec::new();
     for (key, body, status, latency, size, data_export) in fetched {
         responses.push(GraphFetched {
@@ -5068,7 +5069,13 @@ pub fn run(
             data_export: data_export.clone(),
         });
     }
-    let finished = finish(&prepared, &responses, default_palette_id)?;
+    // `finish` moves the request bodies into `sources`; `run` returns the prepared requests to
+    // its harness callers, so keep the bodies those callers passed in.
+    let request_bodies: Vec<Value> = prepared.requests.iter().map(|request| request.body.clone()).collect();
+    let finished = finish(&mut prepared, &responses, default_palette_id)?;
+    for (request, body) in prepared.requests.iter_mut().zip(request_bodies) {
+        request.body = body;
+    }
     Ok((prepared, finished))
 }
 
@@ -5294,5 +5301,167 @@ mod graph_remainder_tests {
         // fields are unlinked and its row is appended with a null in the master column.
         assert_eq!(rows.len(), 1, "{merged}");
         assert_eq!(rows[0]["data"], json!(["a", "b"]));
+    }
+
+    fn line_config(series: usize) -> Value {
+        let y_items: Vec<Value> = (0..series)
+            .map(|index| {
+                json!({
+                    "guid": format!("y{index}"),
+                    "title": format!("y{index}"),
+                    "data_type": "integer",
+                    "type": "MEASURE",
+                    "id": format!("y{index}"),
+                })
+            })
+            .collect();
+        json!({
+            "version": "15",
+            "datasetsIds": ["demo"],
+            "visualization": {
+                "id": "line",
+                "placeholders": [
+                    {"id": "x", "items": [
+                        {"guid": "x", "title": "x", "data_type": "string", "type": "DIMENSION", "id": "x"}
+                    ]},
+                    {"id": "y", "items": y_items},
+                ],
+            },
+            "colors": [],
+            "shapes": [],
+            "segments": [],
+            "labels": [],
+            "sort": [],
+            "filters": [],
+            "links": [],
+            "extraSettings": {},
+        })
+    }
+
+    fn line_response(categories: usize, series: usize) -> Value {
+        let mut fields = vec![json!({
+            "id": "x", "title": "x", "data_type": "string", "type": "DIMENSION", "legend_item_id": 0
+        })];
+        fields.extend((0..series).map(|index| {
+            json!({
+                "id": format!("y{index}"), "title": format!("y{index}"), "data_type": "integer",
+                "type": "MEASURE", "legend_item_id": index + 1
+            })
+        }));
+        let legend: Vec<i64> = (0..=series as i64).collect();
+        let rows: Vec<Value> = (0..categories)
+            .map(|category| {
+                let mut data = vec![json!(format!("c{category}"))];
+                data.extend((0..series).map(|series_index| {
+                    json!(((category * 7 + series_index * 3) % 101) as f64)
+                }));
+                json!({"data": data, "legend": legend})
+            })
+            .collect();
+        json!({"fields": fields, "result_data": [{"rows": rows}]})
+    }
+
+    fn line_fetched(body: Value) -> GraphFetched {
+        GraphFetched {
+            key: "demo_result".to_string(),
+            dataset: "demo".to_string(),
+            status: 200,
+            latency: 0.0,
+            size: 0,
+            body,
+            data_export: None,
+        }
+    }
+
+    fn line_prepared(config: Value, request_body: Value) -> GraphPrepared {
+        GraphPrepared {
+            config,
+            params: json!({}),
+            requests: vec![GraphSourceRequest {
+                key: "demo_result".to_string(),
+                dataset: "demo".to_string(),
+                body: request_body,
+            }],
+            drill_down: Value::Null,
+        }
+    }
+
+    #[test]
+    fn line_data_builds_points_from_a_borrowed_response() {
+        let config = line_config(2);
+        let fetched = vec![line_fetched(line_response(3, 2))];
+        let data = build_data(&config, &fetched, "classic20").expect("line data");
+        let graphs = data.get("graphs").and_then(Value::as_array).expect("graphs");
+        assert_eq!(graphs.len(), 2);
+        let points = graphs[0].get("data").and_then(Value::as_array).expect("points");
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0]["x"], json!(0));
+        assert_eq!(points[0]["y"].as_f64(), Some(0.0));
+        assert_eq!(points[1]["x"], json!(1));
+        assert_eq!(points[1]["y"].as_f64(), Some(7.0));
+        assert_eq!(graphs[1]["data"][2]["y"].as_f64(), Some(17.0));
+        assert_eq!(
+            data.get("categories").and_then(Value::as_array).map(Vec::len),
+            Some(3)
+        );
+        // The same borrowed response still feeds a second build unchanged.
+        let again = build_data(&config, &fetched, "classic20").expect("second build");
+        assert_eq!(again, data);
+    }
+
+    #[test]
+    fn finish_moves_request_bodies_into_sources() {
+        let config = line_config(1);
+        let request_body = json!({
+            "fields": [{"ref": {"type": "id", "id": "x"}}],
+            "with_totals": false,
+        });
+        let mut prepared = line_prepared(config, request_body.clone());
+        let fetched = vec![line_fetched(line_response(2, 1))];
+        let finished = finish(&mut prepared, &fetched, "classic20").expect("finish");
+        assert_eq!(
+            finished.sources.pointer("/demo_result/data"),
+            Some(&request_body),
+            "sources.data must keep the request body"
+        );
+        assert_eq!(
+            finished.sources.pointer("/demo_result/sourceId"),
+            Some(&json!("demo_result"))
+        );
+        assert!(prepared.requests[0].body.is_null(), "the body is moved, not cloned");
+        assert_eq!(finished.config["manageTooltipConfig"], json!("wizard-manage-tooltip-config"));
+        assert!(!finished.library.is_null());
+    }
+
+    /// Microbenchmark: `cargo test --release graph_data_build_large_line -- --ignored --nocapture`
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn graph_data_build_large_line() {
+        let (categories, series) = (500, 20);
+        let config = line_config(series);
+        let fetched = vec![line_fetched(line_response(categories, series))];
+        let _ = build_data(&config, &fetched, "classic20").expect("warm-up");
+        let mut times = Vec::new();
+        #[cfg(feature = "alloc-profile")]
+        let mut allocation_snapshots = Vec::new();
+        for _ in 0..5 {
+            #[cfg(feature = "alloc-profile")]
+            crate::alloc_profile::reset();
+            let started = std::time::Instant::now();
+            let data = build_data(&config, &fetched, "classic20").expect("bench build");
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(&data);
+            times.push(elapsed);
+            #[cfg(feature = "alloc-profile")]
+            allocation_snapshots.push(crate::alloc_profile::snapshot());
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "graph build_data {categories}x{series}: median {:.2} ms, runs {:?}",
+            times[times.len() / 2],
+            times
+        );
+        #[cfg(feature = "alloc-profile")]
+        eprintln!("alloc-profile runs: {allocation_snapshots:?}");
     }
 }

@@ -817,14 +817,14 @@ pub(crate) fn axis_formatting(
 
 /// Build the Gravity `data` payload, the envelope `config` and the `sources` member.
 pub fn finish(
-    prepared: &graph_engine::GraphPrepared,
+    prepared: &mut graph_engine::GraphPrepared,
     fetched: &[GraphFetched],
     default_palette_id: &str,
 ) -> Result<BarFinished, String> {
     let data = build_data(&prepared.config, fetched, default_palette_id)?;
     let config = build_envelope_config(&prepared.config, &prepared.params);
     let mut sources = Map::new();
-    for (request, response) in prepared.requests.iter().zip(fetched.iter()) {
+    for (request, response) in prepared.requests.iter_mut().zip(fetched.iter()) {
         let mut source = Map::new();
         source.insert("sourceId".to_string(), json!(request.key));
         source.insert("sourceType".to_string(), json!("bi_datasets"));
@@ -832,7 +832,7 @@ pub fn finish(
         source.insert("latency".to_string(), json!(response.latency));
         source.insert("size".to_string(), json!(response.size));
         source.insert("datasetId".to_string(), json!(request.dataset));
-        source.insert("data".to_string(), request.body.clone());
+        source.insert("data".to_string(), std::mem::take(&mut request.body));
         sources.insert(request.key.clone(), Value::Object(source));
     }
     Ok(BarFinished {
@@ -863,11 +863,10 @@ fn build_data(
     if visualization_id == "bar" && has_colors {
         return build_color_bar_data(config, fetched, default_palette_id, false);
     }
-    let response = fetched
+    let response = &fetched
         .first()
         .ok_or_else(|| "gravity bar: no fetched source".to_string())?
-        .body
-        .clone();
+        .body;
     let visualization = config
         .get("visualization")
         .ok_or_else(|| "gravity bar: visualization is missing".to_string())?;
@@ -894,7 +893,7 @@ fn build_data(
         .and_then(Value::as_str)
         .ok_or_else(|| "gravity bar: dataset is missing".to_string())?
         .to_string();
-    let table = result_table(&response, &dataset)?;
+    let table = result_table(response, &dataset)?;
     let category_index = table
         .index_of(&category_field)
         .ok_or_else(|| "gravity bar: category field is not in the response".to_string())?;
@@ -1248,11 +1247,10 @@ fn build_color_bar_data(
     default_palette_id: &str,
     percent_stacking: bool,
 ) -> Result<Value, String> {
-    let response = fetched
+    let response = &fetched
         .first()
         .ok_or_else(|| "gravity bar: no fetched source".to_string())?
-        .body
-        .clone();
+        .body;
     let visualization = config
         .get("visualization")
         .ok_or_else(|| "gravity bar: visualization is missing".to_string())?;
@@ -1287,7 +1285,7 @@ fn build_color_bar_data(
         .and_then(Value::as_str)
         .ok_or_else(|| "gravity bar: dataset is missing".to_string())?
         .to_string();
-    let table = result_table(&response, &dataset)?;
+    let table = result_table(response, &dataset)?;
     let category_index = table
         .index_of(&category_field)
         .ok_or_else(|| "gravity bar: category field is not in the response".to_string())?;

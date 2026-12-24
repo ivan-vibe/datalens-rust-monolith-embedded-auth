@@ -35,9 +35,9 @@
 //! }?;
 //! ...
 //! let finished = if gravity_scatter {
-//!     crate::gravity_scatter::finish(&prepared, &fetched, &state.default_color_palette)
+//!     crate::gravity_scatter::finish(&mut prepared, &fetched, &state.default_color_palette)
 //! } else {
-//!     crate::graph_engine::finish(&prepared, &fetched, &state.default_color_palette)
+//!     crate::graph_engine::finish(&mut prepared, &fetched, &state.default_color_palette)
 //! }?;
 //! ```
 //!
@@ -1493,14 +1493,14 @@ pub fn build_config(config: &Value, params: &Value) -> Value {
 /// renderer uses), so `run_rust_graph` can keep one `finished.sources/data/config/library`
 /// envelope path for both renderers.
 pub fn finish(
-    prepared: &GraphPrepared,
+    prepared: &mut GraphPrepared,
     fetched: &[GraphFetched],
     default_palette_id: &str,
 ) -> Result<GraphFinished, String> {
     let data = build_data(&prepared.config, fetched, default_palette_id)?;
     let config = build_config(&prepared.config, &prepared.params);
     let mut sources = Map::new();
-    for (request, response) in prepared.requests.iter().zip(fetched.iter()) {
+    for (request, response) in prepared.requests.iter_mut().zip(fetched.iter()) {
         let mut source = Map::new();
         source.insert("sourceId".to_string(), json!(request.key));
         source.insert("sourceType".to_string(), json!("bi_datasets"));
@@ -1508,7 +1508,7 @@ pub fn finish(
         source.insert("latency".to_string(), json!(response.latency));
         source.insert("size".to_string(), json!(response.size));
         source.insert("datasetId".to_string(), json!(request.dataset));
-        source.insert("data".to_string(), request.body.clone());
+        source.insert("data".to_string(), std::mem::take(&mut request.body));
         sources.insert(request.key.clone(), Value::Object(source));
     }
     Ok(GraphFinished {
@@ -1527,7 +1527,7 @@ pub fn run(
     fetched: &[(String, Value, u16, f64, u64, Option<Value>)],
     default_palette_id: &str,
 ) -> Result<(GraphPrepared, GraphFinished), String> {
-    let prepared = prepare(shared, params, datasets)?;
+    let mut prepared = prepare(shared, params, datasets)?;
     let mut responses = Vec::new();
     for (key, body, status, latency, size, data_export) in fetched {
         responses.push(GraphFetched {
@@ -1545,7 +1545,13 @@ pub fn run(
             data_export: data_export.clone(),
         });
     }
-    let finished = finish(&prepared, &responses, default_palette_id)?;
+    // `finish` moves the request bodies into `sources`; `run` returns the prepared requests to
+    // its harness callers, so keep the bodies those callers passed in.
+    let request_bodies: Vec<Value> = prepared.requests.iter().map(|request| request.body.clone()).collect();
+    let finished = finish(&mut prepared, &responses, default_palette_id)?;
+    for (request, body) in prepared.requests.iter_mut().zip(request_bodies) {
+        request.body = body;
+    }
     Ok((prepared, finished))
 }
 
@@ -1604,7 +1610,7 @@ mod parity {
                 ),
             },
         );
-        let prepared = prepare(&shared, &params, &datasets).expect("prepare");
+        let mut prepared = prepare(&shared, &params, &datasets).expect("prepare");
         assert_eq!(prepared.requests[0].body, expected_request, "request body");
         let fetched = vec![GraphFetched {
             key: prepared.requests[0].key.clone(),
@@ -1615,7 +1621,7 @@ mod parity {
             body: data_api,
             data_export: None,
         }];
-        let finished = finish(&prepared, &fetched, "default20").expect("finish");
+        let finished = finish(&mut prepared, &fetched, "default20").expect("finish");
         assert_eq!(
             serde_json::to_string(&finished.data).unwrap(),
             serde_json::to_string(&expected["data"]).unwrap(),
