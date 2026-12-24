@@ -3277,11 +3277,13 @@ fn generate_table_rows(
             .pointer("/header_with_info/header_info")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let values = row_data
+        // Borrow the row values: cloning the whole array per row was pure copy pressure in
+        // the hottest pivot builder.
+        let values: &[Value] = row_data
             .get("values")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut cells: Vec<Value> = Vec::new();
         let mut header_parent_by_index: Vec<Value> = Vec::new();
         let mut measure_guid = String::new();
@@ -3418,10 +3420,9 @@ fn generate_table_rows(
                 }
                 continue;
             }
-            let cell_vector = pivot_data_row_value
-                .as_array()
-                .cloned()
-                .ok_or_else(|| "malformed pivot value".to_string())?;
+            if !pivot_data_row_value.is_array() {
+                return Err("malformed pivot value".to_string());
+            }
             let dataset_field = dataset_field_from_cell(ctx, pivot_data_row_value);
             let mut cell = Map::new();
             match dataset_field.as_ref().and_then(field_id) {
@@ -3439,7 +3440,7 @@ fn generate_table_rows(
             cell_id += 1;
             let metadata = get_row_cell_metadata(
                 ctx,
-                &Value::Array(cell_vector),
+                pivot_data_row_value,
                 &annotations,
                 dataset_field.as_ref(),
                 &bars,
