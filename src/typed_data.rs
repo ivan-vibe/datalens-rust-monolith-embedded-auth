@@ -215,13 +215,40 @@ impl ResultBody {
     }
 }
 
+/// One flat-table row as the builders need it: the cells stay `Value` (they are appended
+/// to the response verbatim), but the legend stays numeric instead of being re-encoded as
+/// a `Vec<Value>` of JSON numbers plus a per-row `{"data": ..., "legend": ...}` map.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct TableRow {
+    pub data: Vec<Value>,
+    pub legend: Vec<i64>,
+}
+
+impl TableRow {
+    /// Convert one wire row from the HTTP/mock `Value` body into the typed row shape.
+    pub fn from_value(value: Value) -> Self {
+        let Value::Object(mut map) = value else {
+            return Self { data: Vec::new(), legend: Vec::new() };
+        };
+        let data = match map.remove("data") {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        let legend = match map.remove("legend") {
+            Some(Value::Array(items)) => items.into_iter().filter_map(|value| value.as_i64()).collect(),
+            _ => Vec::new(),
+        };
+        Self { data, legend }
+    }
+}
+
 /// Consuming split of a `/result` body for the flat-table builder: the first chunk's rows
 /// and the fields are **moved** out of the typed response instead of deep-cloned from a
 /// `Value` tree. The rebuilt `Value` shapes are exactly the wire shapes the table builders
-/// have always consumed.
+/// have always consumed (fields stay `Value` — they also feed the response's `extra`).
 pub struct TableParts {
     pub fields: Vec<Value>,
-    pub rows: Vec<Value>,
+    pub rows: Vec<TableRow>,
     pub data_export: Value,
 }
 
@@ -244,28 +271,16 @@ impl DataBody {
             .into_iter()
             .filter_map(|field| serde_json::to_value(field).ok())
             .collect();
-        let rows: Vec<Value> = result_data
+        let rows: Vec<TableRow> = result_data
             .into_iter()
             .next()
             .map(|chunk| {
                 chunk
                     .rows
                     .into_iter()
-                    .map(|row| {
-                        // Move the cell `Value`s; no clone of the row batch.
-                        let mut map = serde_json::Map::with_capacity(2);
-                        map.insert("data".to_string(), Value::Array(row.data));
-                        map.insert(
-                            "legend".to_string(),
-                            Value::Array(
-                                row.legend
-                                    .into_iter()
-                                    .map(|id| Value::Number(id.into()))
-                                    .collect(),
-                            ),
-                        );
-                        Value::Object(map)
-                    })
+                    // Move the cell `Value`s and keep the legend as `i64`: no per-row map
+                    // and no `Vec<Value>` of JSON numbers.
+                    .map(|row| TableRow { data: row.data, legend: row.legend })
                     .collect()
             })
             .unwrap_or_default();

@@ -94,44 +94,75 @@ pub async fn run(
     let fetch_started = Instant::now();
     let mut fetched = Vec::with_capacity(prepared.requests.len());
     let mut data_export = Map::new();
-    let mut sources = Map::new();
     let mut forbidden = false;
     for request in &prepared.requests {
-        let outcome = data_direct::result(
-            &state.http,
-            &state.data_api,
-            headers,
-            &request.dataset,
-            &request.body,
-        )
-        .await
-        .map_err(|(status, message)| (status, format!("geo data-api: {message}")))?;
-        let status = outcome.status;
-        let size = outcome.json_len;
-        let body = outcome.body;
-        if !status.is_success() {
-            return Err(data_fetch_error(
-                &request.key,
-                status.as_u16(),
+        // Same typed-input route as the graph builders: an in-process data-api answer is
+        // rebuilt into the wire `Value` by moving its rows/cells, and the precomputed
+        // `json_len` is the source size (no full response serialization for either).
+        let (status, body, size, export) = if data_direct::installed() {
+            match data_direct::result_typed(
+                &state.http,
+                &state.data_api,
+                headers,
+                &request.dataset,
                 &request.body,
-                &body,
-            ));
-        }
+            )
+            .await
+            .map_err(|(status, message)| (status, format!("geo data-api: {message}")))?
+            {
+                crate::data_direct::TypedResult::Ok(outcome) => {
+                    let status = outcome.status;
+                    let size = outcome.json_len;
+                    let data_export = outcome.data_export;
+                    let Some((body, export)) = outcome.body.into_result_wire_value(data_export)
+                    else {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "geo data-api: unexpected pivot body".to_string(),
+                        ));
+                    };
+                    (status, body, size, Some(export))
+                }
+                crate::data_direct::TypedResult::Failed { status, body } => {
+                    if !status.is_success() {
+                        return Err(data_fetch_error(
+                            &request.key,
+                            status.as_u16(),
+                            &request.body,
+                            &body,
+                        ));
+                    }
+                    let size = dl_api::json_len(&body);
+                    let export = body.get("data_export").cloned();
+                    (status, body, size, export)
+                }
+            }
+        } else {
+            let outcome = data_direct::result(
+                &state.http,
+                &state.data_api,
+                headers,
+                &request.dataset,
+                &request.body,
+            )
+            .await
+            .map_err(|(status, message)| (status, format!("geo data-api: {message}")))?;
+            let status = outcome.status;
+            let size = outcome.json_len;
+            let export = outcome.data_export;
+            let body = outcome.body;
+            if !status.is_success() {
+                return Err(data_fetch_error(
+                    &request.key,
+                    status.as_u16(),
+                    &request.body,
+                    &body,
+                ));
+            }
+            (status, body, size, export)
+        };
         forbidden |= body.get("data_export_forbidden") == Some(&Value::Bool(true));
-        let mut source = Map::new();
-        source.insert("sourceId".to_string(), json!(request.key));
-        source.insert("sourceType".to_string(), json!("bi_datasets"));
-        source.insert("status".to_string(), json!(status.as_u16()));
-        source.insert("latency".to_string(), json!(0));
-        source.insert("size".to_string(), json!(size));
-        source.insert("datasetId".to_string(), json!(request.dataset));
-        source.insert("data".to_string(), request.body.clone());
-        let query = blocks_query(&body);
-        if !query.is_empty() {
-            source.insert("info".to_string(), json!({"query": query}));
-        }
-        sources.insert(request.key.clone(), Value::Object(source));
-        if let Some(export) = outcome.data_export {
+        if let Some(export) = export {
             data_export.insert(request.key.clone(), export);
         }
         fetched.push(GraphFetched {
@@ -147,6 +178,33 @@ pub async fn run(
     let latency_ms = fetch_started.elapsed().as_millis() as u64;
     let (data, bounds) = build_data(&prepared, &fetched)
         .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    // The builders only borrow `body`; once they are done the same `Value` moves into the
+    // envelope's `sources[].data` instead of being deep-cloned per fetched source.
+    let mut sources = Map::with_capacity(fetched.len());
+    for item in fetched {
+        let query = blocks_query(&item.body);
+        let GraphFetched {
+            key,
+            dataset,
+            status,
+            latency: _,
+            size,
+            body,
+            data_export: _,
+        } = item;
+        let mut source = Map::new();
+        source.insert("sourceId".to_string(), Value::String(key.clone()));
+        source.insert("sourceType".to_string(), json!("bi_datasets"));
+        source.insert("status".to_string(), json!(status));
+        source.insert("latency".to_string(), json!(0));
+        source.insert("size".to_string(), json!(size));
+        source.insert("datasetId".to_string(), Value::String(dataset));
+        source.insert("data".to_string(), body);
+        if !query.is_empty() {
+            source.insert("info".to_string(), json!({"query": query}));
+        }
+        sources.insert(key, Value::Object(source));
+    }
     let library = geo_library(&prepared.config, bounds);
     let config = geo_config(&prepared.config, &prepared.params);
     Ok(GeoAnswer {
@@ -431,8 +489,8 @@ fn geo_library(config: &Value, bounds: Bounds) -> Value {
 /// `row.data` (identical to `graph_engine::response_index_by_guid`).
 struct LayerData<'a> {
     rows: &'a [Value],
-    indices: HashMap<String, usize>,
-    fields: HashMap<String, &'a Value>,
+    indices: HashMap<&'a str, usize>,
+    fields: HashMap<&'a str, &'a Value>,
 }
 
 impl<'a> LayerData<'a> {
@@ -446,28 +504,31 @@ impl<'a> LayerData<'a> {
         if let Some(items) = body.get("fields").and_then(Value::as_array) {
             for field in items {
                 if let Some(id) = field.get("id").and_then(Value::as_str) {
-                    fields.insert(id.to_string(), field);
+                    fields.insert(id, field);
                 }
             }
         }
         let mut indices = HashMap::new();
-        let legend: Vec<i64> = body
+        let legend = body
             .pointer("/result_data/0/rows/0/legend")
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_i64).collect())
-            .unwrap_or_default();
-        for (id, field) in &fields {
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for (&id, field) in &fields {
             let Some(legend_id) = field.get("legend_item_id").and_then(Value::as_i64) else {
                 continue;
             };
-            if let Some(position) = legend.iter().position(|value| *value == legend_id) {
-                indices.insert(id.clone(), position);
+            if let Some(position) = legend
+                .iter()
+                .position(|value| value.as_i64() == Some(legend_id))
+            {
+                indices.insert(id, position);
             }
         }
         // No rows yet: the field order still defines the future column order.
         if indices.is_empty() {
-            let mut ordered: Vec<(&String, &Value)> =
-                fields.iter().map(|(id, field)| (id, *field)).collect();
+            let mut ordered: Vec<(&str, &Value)> =
+                fields.iter().map(|(&id, &field)| (id, field)).collect();
             ordered.sort_by_key(|(_, field)| {
                 field
                     .get("legend_item_id")
@@ -475,7 +536,7 @@ impl<'a> LayerData<'a> {
                     .unwrap_or(i64::MAX)
             });
             for (position, (id, _)) in ordered.into_iter().enumerate() {
-                indices.insert(id.clone(), position);
+                indices.insert(id, position);
             }
         }
         Self {
@@ -1088,21 +1149,21 @@ fn build_data(
     fetched: &[GraphFetched],
 ) -> Result<(Value, Bounds), String> {
     let config = &prepared.config;
+    let empty_visualization = Value::Object(Map::new());
     let visualization = config
         .get("visualization")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let layers = array(&visualization, "layers").to_vec();
+        .unwrap_or(&empty_visualization);
+    let layers = array(visualization, "layers");
     let layered = !layers.is_empty();
-    let layer_values: Vec<Value> = if layered {
-        layers
+    let layer_values: Vec<&Value> = if layered {
+        layers.iter().collect()
     } else {
-        vec![visualization.clone()]
+        vec![visualization]
     };
     let default_palette = "default20";
     let mut outputs = Vec::with_capacity(layer_values.len());
     let mut bounds = Bounds::default();
-    for (index, layer) in layer_values.iter().enumerate() {
+    for (index, layer) in layer_values.into_iter().enumerate() {
         let fetched_layer = fetched
             .get(index)
             .ok_or_else(|| "geo: data-api answer is missing for a layer".to_string())?;
@@ -1110,7 +1171,7 @@ fn build_data(
         let layer_id = if layered {
             layer_type(layer)
         } else {
-            geo_visualization_id(&visualization)
+            geo_visualization_id(visualization)
         };
         let output = build_layer(config, layer, &data, &layer_id, layered, default_palette)?;
         bounds.merge(output.bounds);
@@ -1380,9 +1441,8 @@ fn build_geopolygon(
                 Value::Object(
                     scale
                         .dictionary
-                        .clone()
-                        .into_iter()
-                        .map(|(key, value)| (key, json!(value)))
+                        .iter()
+                        .map(|(key, value)| (key.clone(), json!(value)))
                         .collect(),
                 ),
             );
@@ -1513,9 +1573,8 @@ fn build_geopoint(
                 Value::Object(
                     scale
                         .dictionary
-                        .clone()
-                        .into_iter()
-                        .map(|(key, value)| (key, json!(value)))
+                        .iter()
+                        .map(|(key, value)| (key.clone(), json!(value)))
                         .collect(),
                 ),
             );
@@ -1775,8 +1834,8 @@ fn build_polyline(
     alpha: f64,
     default_palette: &str,
 ) -> LayerOutput {
-    let grouping: Vec<Value> = placeholder_items(layer, "grouping").to_vec();
-    let measures: Vec<Value> = placeholder_items(layer, "measures").to_vec();
+    let grouping = placeholder_items(layer, "grouping");
+    let measures = placeholder_items(layer, "measures");
     let show_points = placeholder(layer, "polyline")
         .and_then(|placeholder| placeholder.get("settings"))
         .and_then(|settings| settings.get("polylinePoints"))
@@ -1792,7 +1851,7 @@ fn build_polyline(
         )
     });
     let sort_field = array(common, "sort").first();
-    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
     let mut group_index: HashMap<String, usize> = HashMap::new();
     let mut bounds = Bounds::default();
     for row in data.rows {
@@ -1823,11 +1882,16 @@ fn build_polyline(
         } else {
             group
         };
-        let position = *group_index.entry(group.clone()).or_insert_with(|| {
-            groups.push((group.clone(), Vec::new()));
-            groups.len() - 1
-        });
-        groups[position].1.push(row.clone());
+        let position = match group_index.get(&group) {
+            Some(position) => *position,
+            None => {
+                let position = groups.len();
+                group_index.insert(group.clone(), position);
+                groups.push((group, Vec::new()));
+                position
+            }
+        };
+        groups[position].1.push(row);
     }
 
     let color_of = |row: &Value| -> Option<String> {
@@ -1879,7 +1943,7 @@ fn build_polyline(
     let mut children = Vec::new();
     for (group, rows) in &groups {
         let mut points: Vec<([f64; 2], &Value)> = Vec::new();
-        for row in rows {
+        for &row in rows {
             let raw = data.cell(row, coordinate_guid);
             let Some(point) = parse_coordinates(raw) else {
                 continue;
@@ -2242,4 +2306,131 @@ mod tests {
         assert_eq!(data[0]["bounds"], json!([null, null]));
         assert_eq!(bounds.left_lat, None);
     }
+
+    /// Manual measurement for the geo input fast path and the clone removals in `run` /
+    /// `build_polyline`: the old full `serde_json::to_value(ResultResponse)` versus the
+    /// typed `into_result_wire_value` (moving rows/cells), plus the cost of the
+    /// `Value::clone` calls that were removed per source and per polyline row. Run with:
+    /// `cargo test --release measure_geo_typed_input -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_geo_typed_input_and_removed_clones() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        const ROWS: usize = 200;
+        const COLS: usize = 24;
+        const ITERATIONS: usize = 20;
+        let fields: Vec<Value> = (0..COLS)
+            .map(|index| {
+                let (data_type, field_type, role) = if index == 0 {
+                    ("string", "DIMENSION", "row")
+                } else {
+                    ("integer", "MEASURE", "measure")
+                };
+                json!({
+                    "legend_item_id": index,
+                    "id": format!("f{index}"),
+                    "title": format!("Column {index}"),
+                    "data_type": data_type,
+                    "field_type": field_type,
+                    "item_type": "field",
+                    "role_spec": {"role": role},
+                })
+            })
+            .collect();
+        let rows: Vec<Value> = (0..ROWS)
+            .map(|row| {
+                let data: Vec<Value> = (0..COLS)
+                    .map(|column| {
+                        if column == 0 {
+                            json!(format!("row-{row}"))
+                        } else {
+                            json!((row * COLS + column) as i64)
+                        }
+                    })
+                    .collect();
+                let legend: Vec<i64> = (0..COLS as i64).collect();
+                json!({"data": data, "legend": legend})
+            })
+            .collect();
+        let value = json!({
+            "fields": fields,
+            "result_data": [{"rows": rows}],
+            "blocks": [],
+            "notifications": [],
+            "data_export": {
+                "background": {"allowed": false, "reason": null},
+                "basic": {"allowed": true, "reason": null}
+            },
+            "data_export_forbidden": false,
+        });
+        let response: dl_api::ResultResponse =
+            serde_json::from_value(value).expect("typed geo response");
+        let export_value = serde_json::to_value(&response.data_export).expect("data export");
+
+        let old_body = serde_json::to_value(&response).expect("old body");
+        let new_body = crate::typed_data::DataBody::Result(crate::typed_data::ResultBody::new(
+            response.clone(),
+        ))
+        .into_result_wire_value(export_value.clone())
+        .expect("typed wire body")
+        .0;
+        assert_eq!(old_body, new_body, "typed input must rebuild the same wire body");
+
+        let mut old_time = Duration::ZERO;
+        let mut new_time = Duration::ZERO;
+        for _ in 0..ITERATIONS {
+            let owned = response.clone();
+            let started = Instant::now();
+            let body = serde_json::to_value(&owned).expect("old body");
+            old_time += started.elapsed();
+            black_box(&body);
+
+            let owned = response.clone();
+            let started = Instant::now();
+            let export = serde_json::to_value(&owned.data_export).expect("data export");
+            let Some((body, _)) = crate::typed_data::DataBody::Result(
+                crate::typed_data::ResultBody::new(owned),
+            )
+            .into_result_wire_value(export)
+            else {
+                unreachable!("typed response is a result body")
+            };
+            new_time += started.elapsed();
+            black_box(&body);
+        }
+        let old_ms = old_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        let new_ms = new_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+
+        let rows = old_body
+            .pointer("/result_data/0/rows")
+            .and_then(Value::as_array)
+            .expect("rows");
+        let mut row_clone_time = Duration::ZERO;
+        let mut body_clone_time = Duration::ZERO;
+        for _ in 0..ITERATIONS {
+            let started = Instant::now();
+            let cloned: Vec<Value> = rows.iter().cloned().collect();
+            row_clone_time += started.elapsed();
+            black_box(&cloned);
+
+            let started = Instant::now();
+            let cloned = old_body.clone();
+            body_clone_time += started.elapsed();
+            black_box(&cloned);
+        }
+        let row_clone_ms = row_clone_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        let body_clone_ms = body_clone_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        println!(
+            "geo 200x24 input: old serde_json::to_value(ResultResponse) {old_ms:.3} ms, \
+             typed into_result_wire_value {new_ms:.3} ms ({:.2}x)",
+            old_ms / new_ms
+        );
+        println!(
+            "geo removed clones (200x24 body, {} bytes): request.body Value::clone \
+             {body_clone_ms:.3} ms, 200 polyline row clones {row_clone_ms:.3} ms",
+            dl_api::json_len(&old_body)
+        );
+    }
+
 }

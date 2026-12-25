@@ -123,12 +123,37 @@ impl Envelope {
     /// The callback must append exactly one complete JSON value. This is the streaming
     /// counterpart of [`Self::member_serialize`]: the table data writer emits its tokens
     /// directly (one pass, no intermediate buffer / `RawValue` copy).
+    ///
+    /// On error the partially written key/value is rolled back, so the caller can write a
+    /// fallback member. Debug builds also re-parse the written slice as a cheap structural
+    /// check that the hand-written JSON is complete and valid.
     pub fn member_raw_json<F>(&mut self, key: &str, write: F) -> io::Result<()>
     where
         F: FnOnce(&mut Vec<u8>) -> io::Result<()>,
     {
+        let start = self.buffer.len();
+        let first_member = self.first_member;
         self.key(key);
-        write(&mut self.buffer)
+        #[cfg(debug_assertions)]
+        let value_start = self.buffer.len();
+        match write(&mut self.buffer) {
+            Ok(()) => {
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    serde_json::from_slice::<serde::de::IgnoredAny>(
+                        &self.buffer[value_start..],
+                    )
+                    .is_ok(),
+                    "member `{key}` raw JSON writer produced an invalid value",
+                );
+                Ok(())
+            }
+            Err(error) => {
+                self.buffer.truncate(start);
+                self.first_member = first_member;
+                Err(error)
+            }
+        }
     }
 
     pub fn member_str(&mut self, key: &str, value: &str) -> io::Result<()> {
