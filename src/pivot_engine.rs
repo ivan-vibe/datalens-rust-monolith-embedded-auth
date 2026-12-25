@@ -5002,10 +5002,17 @@ fn simple_view_eligible_typed(
                         }
                         continue;
                     }
-                    if !field.item_type.is_empty() && field.item_type != "field" {
-                        return false;
+                    // A real sub-totals structure carries extra legend ids besides the
+                    // field one: the placeholder template legend and the total-role
+                    // legends (`legend_item_ids: [field, placeholder]` /
+                    // `[measure, total]`). The builder resolves them per cell, like the
+                    // legacy one does, so they are allowed here.
+                    if field.item_type == "placeholder"
+                        || field.role_spec.role == dl_query::Role::Total
+                    {
+                        continue;
                     }
-                    if field.role_spec.role == dl_query::Role::Total {
+                    if !field.item_type.is_empty() && field.item_type != "field" {
                         return false;
                     }
                 }
@@ -8807,6 +8814,84 @@ mod pivot_forms_tests {
             "extraSettings": {},
             "datasetsPartialFields": [[]]
         })
+    }
+
+    /// Measure Names on the rows together with row subtotals: the total rows get their
+    /// placeholder labels after the measure-name metadata, both builders must agree.
+    #[test]
+    fn measure_names_rows_with_subtotals_typed_fast_path_matches_legacy() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let mut shared = measure_names_rows_shared();
+        shared["visualization"]["placeholders"][1]["items"][0]["subTotalsSettings"] =
+            json!({"enabled": true});
+        let request_value = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let request: PivotRequest =
+            serde_json::from_value(request_value).expect("pivot request json");
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into()), Some("84".into())],
+                vec![Some("Asia".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("Measure Names rows with subtotals must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// A real data-api sub-total answer (`subTotalsSettings.enabled`) references extra
+    /// placeholder/total legends in `pivot.structure` (`legend_item_ids: [field, placeholder]`,
+    /// `[measure, total]`); the gate must allow that shape and the typed builder must match
+    /// `build_data`.
+    #[test]
+    fn real_subtotals_structure_typed_fast_path_matches_legacy() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let mut shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        shared["visualization"]["placeholders"][1]["items"][0]["subTotalsSettings"] =
+            json!({"enabled": true});
+        let request_value = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let request: PivotRequest =
+            serde_json::from_value(request_value).expect("pivot request json");
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into())],
+                vec![Some("Asia".into()), Some("7".into())],
+            ],
+        );
+        let has_extra_legends = typed.pivot.structure.iter().any(|item| item.legend_item_ids.len() > 1);
+        assert!(has_extra_legends, "a real subtotal structure has extra legend ids");
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("real subtotal structures must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
     /// `Measure Values` in the rows placeholder: `build_request` sends it exactly like
