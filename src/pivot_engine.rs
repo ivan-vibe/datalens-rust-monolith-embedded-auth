@@ -3930,31 +3930,6 @@ fn sparkline_overlay<'a>(
     })
 }
 
-/// Sparkline view options the simple view can emit: any `kind` (the view options are opaque
-/// JSON copied onto the cell) as long as an option key does not shadow a fixed value-cell
-/// field. Anything else is the legacy builder's job.
-fn sparkline_options_supported(sparklines: &PivotSparklines) -> bool {
-    const CELL_KEYS: [&str; 11] = [
-        "id",
-        "fieldId",
-        "value",
-        "colorKey",
-        "isTotalCell",
-        "css",
-        "type",
-        "formattedValue",
-        "dates",
-        "secondary",
-        "secondaryDates",
-    ];
-    sparklines.by_field.values().all(|series| {
-        series
-            .options
-            .keys()
-            .all(|key| !CELL_KEYS.contains(&key.as_str()))
-    })
-}
-
 /// `pivot_row_key` over the typed context: the same key from `PivotCellVector`s.
 fn typed_pivot_row_key(
     ctx: &TypedSimpleContext<'_>,
@@ -4761,12 +4736,7 @@ impl Serialize for PivotData<'_> {
 /// view (`sparkline_overlay`; only option keys that would shadow a fixed value-cell field
 /// fall back), and totals, nested column headers, markup and tree fields are part of the
 /// typed builder.
-fn simple_view_shared_eligible(shared: &Value, sparklines: Option<&PivotSparklines>) -> bool {
-    if let Some(sparklines) = sparklines {
-        if !sparkline_options_supported(sparklines) {
-            return false;
-        }
-    }
+fn simple_view_shared_eligible(shared: &Value) -> bool {
     if shared_has_hierarchy(shared) {
         return false;
     }
@@ -4971,9 +4941,8 @@ fn simple_cell_type_for_field(field: &SimpleField<'_>) -> Option<&'static str> {
 fn simple_view_eligible_typed(
     shared: &Value,
     response: &dl_api::dto::PivotResponse,
-    sparklines: Option<&PivotSparklines>,
 ) -> bool {
-    if !simple_view_shared_eligible(shared, sparklines) {
+    if !simple_view_shared_eligible(shared) {
         return false;
     }
     let field_for = |legend_id: i64| {
@@ -6661,7 +6630,7 @@ pub fn build_data_view_typed<'a>(
     if pivot_data.rows.is_empty() && pivot_data.columns_with_info.is_empty() {
         return Ok(Some(PivotData::View(PivotView::empty())));
     }
-    if !simple_view_eligible_typed(shared, response, sparklines) {
+    if !simple_view_eligible_typed(shared, response) {
         return Ok(None);
     }
     match TypedSimpleViewBuilder::new(shared, response, sparklines, lang).build()? {
@@ -9660,27 +9629,47 @@ mod pivot_forms_tests {
         );
     }
 
-    /// An option key that would shadow a fixed value-cell field is outside the simple
-    /// view: the gate rejects it and the legacy builder handles the cell.
+    /// Sparkline option keys that shadow fixed value-cell fields are applied last, like
+    /// the legacy `apply_pivot_sparkline` loop (`cell.insert(key, value)` after all fixed
+    /// fields): no gate rejection, typed == legacy.
     #[test]
-    fn unsupported_sparkline_options_fall_back() {
+    fn sparkline_options_shadowing_fixed_fields_match_legacy() {
         let value_body = sparkline_dated_response();
         let shared = columned_shared();
-        let mut sparklines = dated_sparklines();
-        sparklines
-            .by_field
-            .get_mut("m1")
-            .unwrap()
-            .options
-            .insert("type".to_string(), json!("number"));
-        let legacy =
-            build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
         let typed: dl_api::dto::PivotResponse =
             serde_json::from_value(value_body.clone()).expect("typed fixture");
-        assert!(build_data_view_typed(&shared, &typed, Some(&sparklines), "ru")
-            .unwrap()
-            .is_none());
-        assert!(legacy["rows"][0]["cells"][1]["type"].is_string());
+        for (key, value) in [
+            ("type", json!("number")),
+            ("value", json!([1, 2, 3])),
+            ("id", json!("custom-id")),
+            ("fieldId", json!("custom-field")),
+            ("colorKey", json!("custom-color")),
+            ("isTotalCell", json!(true)),
+            ("css", json!({"backgroundColor": "red"})),
+            ("formattedValue", json!("formatted")),
+            ("dates", json!(["2024-01-01"])),
+            ("secondary", json!([5, 6])),
+            ("secondaryDates", json!(["2024-01-01"])),
+        ] {
+            let mut sparklines = dated_sparklines();
+            sparklines
+                .by_field
+                .get_mut("m1")
+                .unwrap()
+                .options
+                .insert(key.to_string(), value.clone());
+            let legacy =
+                build_data(&shared, &json!({}), &value_body, "ru", Some(&sparklines)).unwrap();
+            let typed_data = build_data_view_typed(&shared, &typed, Some(&sparklines), "ru")
+                .unwrap()
+                .unwrap_or_else(|| panic!("shadowing sparkline option {key} must take the typed fast path"));
+            assert!(typed_data.is_view());
+            assert_eq!(
+                serde_json::to_value(&typed_data).unwrap(),
+                legacy,
+                "shadowing sparkline option {key}"
+            );
+        }
     }
 
     /// `barsSettings` on the typed path: one-color, two-color (palette indices), gradient
