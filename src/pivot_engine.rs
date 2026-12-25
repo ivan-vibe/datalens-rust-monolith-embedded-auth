@@ -8656,6 +8656,48 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&typed).unwrap(), legacy);
     }
 
+    /// Real service: Measure Names on the columns with a row subtotal — the production
+    /// totals shape (measure-name column axis, extra placeholder/total legends).
+    #[test]
+    fn measure_names_columns_with_subtotals_typed_fast_path_matches_legacy() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let mut shared = measure_names_rows_shared();
+        shared["visualization"]["placeholders"][0]["items"] = json!([
+            {"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}
+        ]);
+        shared["visualization"]["placeholders"][1]["items"] = json!([
+            {"guid": "f_region", "title": "Region", "type": "DIMENSION", "data_type": "string",
+             "subTotalsSettings": {"enabled": true}}
+        ]);
+        let request_value = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let request: PivotRequest =
+            serde_json::from_value(request_value).expect("pivot request json");
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("42".into()), Some("84".into())],
+                vec![Some("Asia".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("Measure Names columns with subtotals must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
     /// A `tree_str` dimension on the rows (real data-api answer): the response carries the
     /// JSON text of the tree path and the typed builder must match the legacy cells. The
     /// backend-pivot-table preparer has no `treeNode`/`treeOffset` enrichment (that is a
