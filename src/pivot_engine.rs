@@ -4733,9 +4733,9 @@ impl Serialize for PivotData<'_> {
 /// are modeled by the typed builder. `Measure Names` and `Measure Values` pseudo
 /// placeholders are allowed (the backend answers them with a `measure_name` legend;
 /// `Measure Values` only in the rows placeholder). Sparkline overlays are modeled by the
-/// view (`sparkline_overlay`; only option keys that would shadow a fixed value-cell field
-/// fall back), and totals, nested column headers, markup and tree fields are part of the
-/// typed builder.
+/// view (`sparkline_overlay`; its option keys are applied last, like the legacy
+/// `cell.insert` loop, and may shadow fixed value-cell fields), and totals, nested column
+/// headers, markup and tree fields are part of the typed builder.
 fn simple_view_shared_eligible(shared: &Value) -> bool {
     if shared_has_hierarchy(shared) {
         return false;
@@ -6536,11 +6536,11 @@ impl<'a> TypedSimpleViewBuilder<'a> {
             head = prefixed;
         }
 
-        // Row-dimension headers patch the leading placeholders.
+        // Row-dimension headers patch the leading placeholders. Like the legacy builder
+        // (`head.get_mut(index)` → `continue`) an entry past the head is ignored: a real
+        // data-api response always has one row-dimension header per row pivot item and
+        // they fit into the `lineHeaderLength` placeholders.
         let row_dimension_headers = &pivot_data.row_dimension_headers;
-        if row_dimension_headers.len() > line_header_length {
-            return Ok(None);
-        }
         let pinned = self
             .extra
             .get("pinnedColumns")
@@ -8979,6 +8979,180 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
+    /// Malformed data-api payloads stay on the legacy fallback: an empty header/value
+    /// cell vector, an unknown legend id in a value cell, and a `row_dimension_headers`
+    /// entry pointing at a column head cell. For the empty vectors the legacy builder
+    /// errors too — the same user-visible path.
+    #[test]
+    fn malformed_pivot_shapes_stay_on_the_fallback() {
+        let shared = settings_shared(measure_with(None, None));
+        let base = settings_response(
+            json!([settings_row("a", "10")]),
+            settings_fields(),
+            settings_structure(None),
+        );
+
+        // Empty header cell vector.
+        let mut empty_header = base.clone();
+        empty_header["pivot_data"]["rows"][0]["header_with_info"]["cells"][0] = json!([]);
+        let typed = typed_fixture(&empty_header);
+        assert!(build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .is_none());
+        assert!(build_data(&shared, &json!({}), &empty_header, "ru", None).is_err());
+
+        // Empty value cell vector.
+        let mut empty_value = base.clone();
+        empty_value["pivot_data"]["rows"][0]["values"][0] = json!([]);
+        let typed = typed_fixture(&empty_value);
+        assert!(build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .is_none());
+        assert!(build_data(&shared, &json!({}), &empty_value, "ru", None).is_err());
+
+        // Unknown legend id in a value cell.
+        let mut unknown_legend = base.clone();
+        unknown_legend["pivot_data"]["rows"][0]["values"][0][0][1] = json!(99);
+        let typed = typed_fixture(&unknown_legend);
+        assert!(build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .is_none());
+        assert!(build_data(&shared, &json!({}), &unknown_legend, "ru", None).is_err());
+
+        // A row-dimension header that lands on a column head cell (known field): the
+        // legacy patch would rewrite the column head, the typed builder refuses it.
+        let shared = columned_shared();
+        let mut columned = columned_response();
+        columned["pivot_data"]["row_dimension_headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([["month", 0, 0]]));
+        let typed = typed_fixture(&columned);
+        assert!(build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .is_none());
+        build_data(&shared, &json!({}), &columned, "ru", None).expect("legacy builder answers");
+    }
+
+    /// The remaining typed-gate rejections are malformed structures: a structure legend id
+    /// missing from `fields`, a `measure_name` on the measure axis, an unknown legend item
+    /// type on an axis, and a `pivot_info` structure item whose legend is not a
+    /// dimension/measure name. Valid data-api answers never carry these.
+    #[test]
+    fn gate_rejects_only_malformed_structure_legends() {
+        let shared = settings_shared(measure_with(None, None));
+        let base = settings_response(
+            json!([settings_row("a", "10")]),
+            settings_fields(),
+            settings_structure(None),
+        );
+        let rejected = |response: &Value| {
+            let typed = typed_fixture(response);
+            build_data_view_typed(&shared, &typed, None, "ru")
+                .unwrap()
+                .is_none()
+        };
+
+        // Structure legend id missing from `fields`.
+        let mut missing_field = base.clone();
+        missing_field["pivot"]["structure"][0]["legend_item_ids"] = json!([77]);
+        assert!(rejected(&missing_field));
+
+        // `measure_name` legend on the measure axis.
+        let mut measure_name_measure = base.clone();
+        measure_name_measure["fields"].as_array_mut().unwrap().push(json!({
+            "legend_item_id": 5, "id": "__@measure_name__", "title": "Measure Names",
+            "data_type": "string", "item_type": "measure_name"
+        }));
+        measure_name_measure["pivot"]["structure"][1]["legend_item_ids"] = json!([5]);
+        assert!(rejected(&measure_name_measure));
+
+        // Unknown legend item type on a row axis.
+        let mut dimension_name_row = base.clone();
+        dimension_name_row["fields"].as_array_mut().unwrap().push(json!({
+            "legend_item_id": 5, "id": "dim", "title": "Dimension Names",
+            "data_type": "string", "item_type": "dimension_name"
+        }));
+        dimension_name_row["pivot"]["structure"][0]["legend_item_ids"] = json!([5]);
+        assert!(rejected(&dimension_name_row));
+
+        // `pivot_info` structure item whose legend is a regular field, not a name pseudo.
+        let mut info_field = base.clone();
+        info_field["pivot"]["structure"].as_array_mut().unwrap().push(json!({
+            "pivot_item_id": 5, "legend_item_ids": [1],
+            "role_spec": {"role": "pivot_info"}, "title": "Dimension Names"
+        }));
+        assert!(rejected(&info_field));
+
+        // The untouched base fixture passes (sanity check for the mutations above).
+        assert!(!rejected(&base));
+    }
+
+    /// `row_dimension_headers` longer than the placeholder head: the legacy builder
+    /// ignores entries past the head (`head.get_mut(index)` → `continue`), the typed
+    /// builder must do the same instead of falling back.
+    #[test]
+    fn longer_row_dimension_headers_match_legacy() {
+        let shared = settings_shared(measure_with(None, None));
+        let mut response = settings_response(
+            json!([settings_row("a", "10"), settings_row("b", "20")]),
+            settings_fields(),
+            settings_structure(None),
+        );
+        // lineHeaderLength = 2 (row header + the single empty column's value).
+        response["pivot_data"]["row_dimension_headers"] = json!([
+            [["metric", 0, 0]],
+            [["extra", 0, 0]],
+            [["extra2", 0, 0]]
+        ]);
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        let typed = typed_fixture(&response);
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("extra row dimension headers past the head must still take the typed path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// `Measure Values` can only be placed in rows: only that build_request branch maps
+    /// it to `ref: measure_name`. In the columns placeholder the pseudo field has no id,
+    /// the request goes out with an empty id reference and the data-api rejects it — such
+    /// a shape never yields a `PivotResponse`, so the gate rejection is unreachable for
+    /// valid answers.
+    #[test]
+    fn measure_values_outside_rows_cannot_yield_a_valid_response() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let mut shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        shared["visualization"]["placeholders"][0]["items"] = json!([
+            {"type": "PSEUDO", "title": "Measure Values", "data_type": "string"}
+        ]);
+        let request = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        assert_eq!(
+            request["fields"][0]["ref"],
+            json!({"type": "id", "id": ""}),
+            "Measure Values outside rows has no field id: {request}"
+        );
+        let request: PivotRequest = serde_json::from_value(request).expect("request json");
+        let service = dl_api::Service::new(
+            dl_api::executor::StaticExecutor::new(vec![vec![
+                Some("Europe".into()),
+                Some("42".into()),
+            ]]),
+            dl_query::Dialect::Postgres,
+        );
+        let result = futures::executor::block_on(service.pivot(&demo_dataset(), &request));
+        assert!(result.is_err(), "the data-api must reject the empty field id");
+    }
+
     /// `Measure Values` in the rows placeholder: `build_request` sends it exactly like
     /// `Measure Names` and the typed row builder must match the legacy answer.
     #[test]
@@ -10166,6 +10340,22 @@ mod pivot_forms_tests {
             .unwrap()
             .push(json!({"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}));
         assert!(supports(&shared).is_err());
+        // build_request would also send the pseudo field as an empty id reference: no
+        // valid data-api answer exists for this shape.
+        let request = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let measure_names_ref = request["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["ref"] == json!({"type": "id", "id": ""}));
+        assert!(measure_names_ref.is_some(), "empty measure ref: {request}");
     }
 
     #[test]
