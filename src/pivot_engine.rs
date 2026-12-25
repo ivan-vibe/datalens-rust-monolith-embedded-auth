@@ -5363,6 +5363,10 @@ fn typed_build_head_level<'a>(
             Cow::Borrowed(field.map(|field| field.id.as_str()).unwrap_or(""))
         };
         let mut dataset_field = ctx.field_dict_get(&field_guid);
+        // `generated_head_cell` resolves the field from the legend only: the total
+        // placeholder resolution below feeds the id/field order but NOT the number/date
+        // formatting (`name.is_null()` / `is_number_field` checks use this field).
+        let legend_field = dataset_field;
         // `table-head-generator.ts:492-505`: total cells are placeholders; their field is
         // resolved through the pivot structure item (`legend_item_ids`).
         let is_total_header = is_total_sub_header
@@ -5460,7 +5464,7 @@ fn typed_build_head_level<'a>(
             ));
         }
         result.cell_type = measures_for_item.first().and_then(cell_type_for_field);
-        if let Some(dataset_field) = dataset_field {
+        if let Some(dataset_field) = legend_field {
             let column_settings_key = if is_measure_name_item {
                 field.map(|field| field.title.as_str()).unwrap_or("")
             } else {
@@ -9801,6 +9805,86 @@ mod pivot_forms_tests {
             serde_json::to_value(&typed_unlimited).unwrap(),
             legacy_unlimited
         );
+    }
+
+    /// `barsSettings.showBarsInTotals`: the total rows get the same bar metadata as
+    /// regular rows (barColor/value/formattedValue/showBar/options), with `showBar`
+    /// false when the flag is off — typed == legacy on the complete totals fixture.
+    #[test]
+    fn bars_show_bars_in_totals_typed_fast_path_matches_legacy() {
+        for show_in_totals in [true, false] {
+            let mut shared = totals_shared();
+            shared["visualization"]["placeholders"][2]["items"][0]["barsSettings"] = json!({
+                "enabled": true,
+                "scale": {"mode": "auto"},
+                "colorSettings": {"colorType": "one-color", "settings": {"color": "#00FF00"}},
+                "showBarsInTotals": show_in_totals
+            });
+            let response = totals_response();
+            assert_fast_path_matches_legacy(&shared, &json!({}), &response, "ru");
+            let data = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+            // The grand-total footer carries the bar metadata on its value cells.
+            let footer = data["footer"].as_array().expect("footer");
+            let total_cell = footer[0]["cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cell| cell.get("barColor").is_some() || cell.get("showBar").is_some())
+                .expect("a total value cell with bar metadata");
+            assert_eq!(total_cell["showBar"], json!(show_in_totals), "{total_cell}");
+            assert_eq!(total_cell["view"], json!("bar"), "{total_cell}");
+        }
+    }
+
+    /// Measure Names rows + column subtotals + nested columns together (real service):
+    /// Columns are Region → Year with a Year-level subtotal, the rows are Measure Names.
+    #[test]
+    fn measure_names_rows_nested_columns_subtotals_typed_fast_path_matches_legacy() {
+        use dl_api::dto::PivotRequest;
+        use dl_api::testing::demo_dataset;
+
+        let mut shared = measure_names_rows_shared();
+        shared["visualization"]["placeholders"][0]["items"] = json!([
+            {"guid": "f_region", "title": "Region", "type": "DIMENSION", "data_type": "string"},
+            {"guid": "f_year", "title": "Year", "type": "DIMENSION", "data_type": "integer",
+             "subTotalsSettings": {"enabled": true}}
+        ]);
+        shared["visualization"]["placeholders"][1]["items"] = json!([
+            {"type": "PSEUDO", "title": "Measure Names", "data_type": "string"}
+        ]);
+        let request_value = build_request(
+            &shared,
+            &json!({}),
+            "ds",
+            &json!("rev"),
+            &json!({"revision_id": "rev", "fields": []}),
+        )
+        .expect("build_request");
+        let request: PivotRequest =
+            serde_json::from_value(request_value).expect("pivot request json");
+        let typed = real_pivot_typed_response(
+            &demo_dataset(),
+            &request,
+            vec![
+                vec![Some("Europe".into()), Some("2020".into()), Some("42".into()), Some("84".into())],
+                vec![Some("Europe".into()), Some("2021".into()), Some("43".into()), Some("86".into())],
+                vec![Some("Asia".into()), Some("2021".into()), Some("7".into()), Some("14".into())],
+            ],
+        );
+        let nested = typed
+            .pivot_data
+            .columns_with_info
+            .first()
+            .map(|column| column.cells.len())
+            .unwrap_or(0);
+        assert!(nested > 1, "expected nested columns: {:?}", typed.pivot_data.columns_with_info.len());
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("Measure Names rows + nested columns + subtotals must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
     /// Sparkline option keys that shadow fixed value-cell fields are applied last, like
