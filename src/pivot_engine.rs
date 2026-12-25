@@ -8698,6 +8698,80 @@ mod pivot_forms_tests {
         assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
     }
 
+    /// A `tree_str` dimension on the **columns** (real data-api answer): tree fields are
+    /// plain string dimension values in the pivot preparer, on both axes.
+    #[test]
+    fn tree_column_headers_typed_fast_path_matches_legacy() {
+        use dl_api::dto::{FieldsItem, PivotRequest, PivotRole};
+        use dl_api::testing::{demo_dataset, pivot_item, pivot_spec};
+        use dl_core::{FieldRef, UserDataType};
+        use dl_query::Role;
+
+        let mut dataset = demo_dataset();
+        let mut tree = dataset
+            .fields
+            .iter()
+            .find(|field| field.guid == "f_region")
+            .expect("f_region")
+            .clone();
+        tree.guid = "f_tree".to_string();
+        tree.title = "Tree".to_string();
+        tree.data_type = Some(UserDataType::TreeStr);
+        tree.initial_data_type = Some(UserDataType::TreeStr);
+        dataset.fields.push(tree);
+
+        let request = PivotRequest {
+            fields: vec![
+                FieldsItem::new(FieldRef::id("f_tree"), Role::Row),
+                FieldsItem::new(FieldRef::id("f_sales"), Role::Measure),
+            ],
+            pivot: pivot_spec(vec![
+                pivot_item(vec![0], PivotRole::Column),
+                pivot_item(vec![1], PivotRole::Measure),
+            ]),
+            autofill_legend: true,
+            ..PivotRequest::default()
+        };
+        let typed = real_pivot_typed_response(
+            &dataset,
+            &request,
+            vec![
+                vec![Some("[\"Europe\", \"France\"]".into()), Some("42".into())],
+                vec![Some("[\"Europe\", \"Germany\"]".into()), Some("7".into())],
+            ],
+        );
+        let value_body = serde_json::to_value(&typed).expect("value body");
+        let mut shared = simple_pivot_shared(&[("f_sales", "Sales", "integer")]);
+        shared["visualization"]["placeholders"][0]["items"] = json!([{
+            "guid": "f_tree", "title": "Tree", "type": "DIMENSION", "data_type": "tree_str"
+        }]);
+        shared["visualization"]["placeholders"][1]["items"] = json!([]);
+        let legacy = build_data(&shared, &json!({}), &value_body, "ru", None).unwrap();
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("tree columns must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
+    /// A markup item in a column header keeps the markup object as the header `name`
+    /// (generated_head_cell has no markup conversion), parity with `build_data`.
+    #[test]
+    fn markup_column_headers_typed_fast_path_matches_legacy() {
+        let shared = columned_shared();
+        let mut response = columned_response();
+        response["fields"][0]["data_type"] = json!("markup");
+        response["pivot_data"]["columns_with_info"][0]["cells"][0][0][0] =
+            json!({"type": "text", "content": "bold month"});
+        let legacy = build_data(&shared, &json!({}), &response, "ru", None).unwrap();
+        let typed = typed_fixture(&response);
+        let data = build_data_view_typed(&shared, &typed, None, "ru")
+            .unwrap()
+            .expect("markup column headers must take the typed fast path");
+        assert!(data.is_view());
+        assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    }
+
     /// A `tree_str` dimension on the rows (real data-api answer): the response carries the
     /// JSON text of the tree path and the typed builder must match the legacy cells. The
     /// backend-pivot-table preparer has no `treeNode`/`treeOffset` enrichment (that is a
