@@ -55,6 +55,7 @@ mod gravity_scatter;
 mod gravity_tree;
 mod gravity_donut;
 mod graph_engine;
+mod graph_view;
 mod js_format;
 mod local_us;
 mod local_http;

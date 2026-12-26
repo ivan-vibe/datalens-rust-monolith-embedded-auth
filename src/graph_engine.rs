@@ -172,6 +172,16 @@ fn config_version(config: &Value) -> u32 {
     }
 }
 
+/// `true` when `shared` is already the latest (v15) wizard config, so `server_config` only
+/// normalizes `version`/`links` and the gravity helpers can read the prepared config.
+pub fn is_current_config(config: &Value) -> bool {
+    match config.get("version") {
+        Some(Value::String(text)) => text == "15",
+        Some(Value::Number(number)) => number.as_u64() == Some(15),
+        _ => false,
+    }
+}
+
 /// v1 -> v2 (`shared/modules/config/wizard/v1/mapV1ConfigToV2.js`): the old singular
 /// `dataset` (or the `datasets` array) becomes `datasetsIds` + `datasetsPartialFields`.
 fn map_v1_to_v2(config: &Value) -> Value {
@@ -736,6 +746,10 @@ fn chrono_format(format: &str) -> String {
 
 fn parse_date_ms(value: &Value) -> Option<i64> {
     let text = value.as_str()?;
+    parse_date_ms_str(text)
+}
+
+fn parse_date_ms_str(text: &str) -> Option<i64> {
     if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
         return Some(parsed.timestamp_millis());
     }
@@ -2392,12 +2406,14 @@ pub struct GraphFetched {
 }
 
 /// The chart's `data` member: either a plain `Value` tree (chartkit/gravity bar/donut/tree)
-/// or a typed, already-preparable builder output (gravity scatter, v9.5). The envelope writes
-/// this enum straight into its body buffer, so the typed variant never materializes a second
-/// JSON tree.
+/// or a typed, already-preparable builder output (gravity scatter, v9.5; simple line/area/column
+/// in the classic and gravity shapes). The envelope writes this enum straight into its body
+/// buffer, so the typed variants never materialize a second JSON tree.
 pub enum GraphData {
     Value(Value),
     Scatter(crate::gravity_scatter::ScatterData),
+    Simple(Box<crate::graph_view::SimpleGraphView>),
+    Gravity(Box<crate::graph_view::GravityView>),
 }
 
 impl GraphData {
@@ -2410,13 +2426,16 @@ impl GraphData {
         match self {
             Self::Value(value) => value.clone(),
             Self::Scatter(data) => data.to_value(),
+            Self::Simple(_) | Self::Gravity(_) => {
+                serde_json::to_value(self).unwrap_or(Value::Null)
+            }
         }
     }
 
     pub fn is_object(&self) -> bool {
         match self {
             Self::Value(value) => value.is_object(),
-            Self::Scatter(_) => true,
+            Self::Scatter(_) | Self::Simple(_) | Self::Gravity(_) => true,
         }
     }
 
@@ -2424,7 +2443,7 @@ impl GraphData {
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Self::Value(value) => value.get(key),
-            Self::Scatter(_) => None,
+            Self::Scatter(_) | Self::Simple(_) | Self::Gravity(_) => None,
         }
     }
 }
@@ -2434,6 +2453,8 @@ impl serde::Serialize for GraphData {
         match self {
             Self::Value(value) => value.serialize(serializer),
             Self::Scatter(data) => data.serialize(serializer),
+            Self::Simple(data) => data.serialize(serializer),
+            Self::Gravity(data) => data.serialize(serializer),
         }
     }
 }
@@ -4897,6 +4918,309 @@ fn layer_key_suffix(key: &str) -> &str {
     key.split_once("_result").map(|(_, suffix)| suffix).unwrap_or("")
 }
 
+/// Config-only gate for the typed simple line/area/column `data` view.
+///
+/// Accepts a single-dataset, single-layer category-axis chart with a plain string x and plain
+/// numeric y fields, no colors/shapes/segments/labels/sort, no axis/extra settings and no y2/x2.
+/// Anything else keeps the legacy `Value` builder.
+pub fn simple_graph_gate(config: &Value, visualization_id: &str) -> bool {
+    if !matches!(visualization_id, "line" | "area" | "column") {
+        return false;
+    }
+    let Some(visualization) = config.get("visualization") else {
+        return false;
+    };
+    if s(visualization, "id") != visualization_id || !array(visualization, "layers").is_empty() {
+        return false;
+    }
+    for key in ["colors", "shapes", "segments", "labels", "sort", "links"] {
+        if !array(config, key).is_empty() {
+            return false;
+        }
+    }
+    if config.get("datasetsIds").and_then(Value::as_array).map(Vec::len) != Some(1) {
+        return false;
+    }
+    for key in ["extraSettings", "colorsConfig", "shapesConfig"] {
+        if !is_empty_settings(config.get(key)) {
+            return false;
+        }
+    }
+    let placeholders = array(visualization, "placeholders");
+    let Some(x_placeholder) = find_placeholder(placeholders, "x") else {
+        return false;
+    };
+    let Some(y_placeholder) = find_placeholder(placeholders, "y") else {
+        return false;
+    };
+    if !is_empty_settings(x_placeholder.get("settings"))
+        || !is_empty_settings(y_placeholder.get("settings"))
+    {
+        return false;
+    }
+    if !placeholder_items(placeholders, "y2").is_empty() {
+        return false;
+    }
+    let x_items = array(x_placeholder, "items");
+    if x_items.len() != 1 {
+        return false;
+    }
+    let x = &x_items[0];
+    if s(x, "type") != "DIMENSION"
+        || s(x, "data_type") != "string"
+        || s(x, "guid").is_empty()
+        || is_markup_field(x)
+    {
+        return false;
+    }
+    let y_items = array(y_placeholder, "items");
+    if y_items.is_empty() {
+        return false;
+    }
+    let mut field_titles: Vec<String> = Vec::with_capacity(y_items.len());
+    for item in y_items {
+        if s(item, "type") != "MEASURE"
+            || !is_numerical_data_type(data_type(item))
+            || s(item, "guid").is_empty()
+            || is_markup_field(item)
+        {
+            return false;
+        }
+        let field_title = fake_title(item);
+        if field_titles.contains(&field_title) {
+            return false;
+        }
+        field_titles.push(field_title);
+    }
+    true
+}
+
+fn is_empty_settings(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(map)) => map.is_empty(),
+        _ => false,
+    }
+}
+
+/// Typed classic `data` view for a simple line/area/column chart, straight from the typed
+/// data-api body (no `Value` rows, no per-point maps). `Ok(None)` means the response shape is
+/// outside the simple view: the caller materializes the legacy `Value` and runs `build_data`.
+pub fn build_simple_view_typed(
+    config: &Value,
+    body: &crate::typed_data::ResultBody,
+    default_palette_id: &str,
+) -> Result<Option<crate::graph_view::SimpleGraphView>, String> {
+    let Some(visualization) = config.get("visualization") else {
+        return Ok(None);
+    };
+    let visualization_id = s(visualization, "id").to_string();
+    if !simple_graph_gate(config, &visualization_id) {
+        return Ok(None);
+    }
+    let is_bar_x = visualization_id == "column";
+    let placeholders = array(visualization, "placeholders");
+    let Some(x_placeholder) = find_placeholder(placeholders, "x") else {
+        return Ok(None);
+    };
+    let Some(y_placeholder) = find_placeholder(placeholders, "y") else {
+        return Ok(None);
+    };
+    let x_item = &array(x_placeholder, "items")[0];
+    let y_items = array(y_placeholder, "items");
+    let x_guid = s(x_item, "guid");
+
+    // The same maps `response_index_by_guid`, `id_to_data_type` and `id_to_title` build from
+    // the `Value` response: legend order → row index, field id → data type / title.
+    let legend = body.legend();
+    let mut legend_positions: HashMap<i64, usize> = HashMap::with_capacity(legend.len());
+    for (position, legend_id) in legend.iter().enumerate() {
+        legend_positions.entry(*legend_id).or_insert(position);
+    }
+    let mut index_by_guid: HashMap<&str, usize> = HashMap::new();
+    let mut data_types: HashMap<&str, &'static str> = HashMap::new();
+    let mut id_to_title: HashMap<&str, &str> = HashMap::new();
+    for field in body.fields() {
+        data_types
+            .entry(field.id.as_str())
+            .or_insert_with(|| crate::typed_data::data_type_str(field.data_type));
+        id_to_title.insert(field.id.as_str(), field.title.as_str());
+        if let Some(position) = legend_positions.get(&field.legend_item_id) {
+            index_by_guid
+                .entry(field.id.as_str())
+                .or_insert(*position);
+        }
+    }
+
+    let x_data_type = data_types
+        .get(x_guid)
+        .copied()
+        .unwrap_or_else(|| data_type(x_item))
+        .to_string();
+    if x_data_type != "string" {
+        return Ok(None);
+    }
+    let Some(&x_index) = index_by_guid.get(x_guid) else {
+        return Ok(None);
+    };
+
+    struct YDraft<'a> {
+        item: &'a Value,
+        title: String,
+        field_title: String,
+        data_type: String,
+        index: usize,
+    }
+    let mut y_drafts: Vec<YDraft<'_>> = Vec::with_capacity(y_items.len());
+    for item in y_items {
+        let guid = s(item, "guid");
+        let value_type = data_types
+            .get(guid)
+            .copied()
+            .unwrap_or_else(|| data_type(item))
+            .to_string();
+        if !is_numerical_data_type(&value_type) {
+            return Ok(None);
+        }
+        let Some(&index) = index_by_guid.get(guid) else {
+            return Ok(None);
+        };
+        let title = if !s(item, "fakeTitle").is_empty() {
+            s(item, "fakeTitle").to_string()
+        } else {
+            id_to_title
+                .get(guid)
+                .map(|title| title.to_string())
+                .unwrap_or_else(|| s(item, "title").to_string())
+        };
+        y_drafts.push(YDraft {
+            item,
+            title,
+            field_title: fake_title(item),
+            data_type: value_type,
+            index,
+        });
+    }
+    for (i, draft) in y_drafts.iter().enumerate() {
+        for other in &y_drafts[i + 1..] {
+            if draft.title == other.title || draft.field_title == other.field_title {
+                // The legacy builder merges equal series titles / matches the tooltip field
+                // by title; keep those shapes on the legacy path.
+                return Ok(None);
+            }
+        }
+    }
+
+    // First pass over rows: category keys (null x rows are skipped, duplicates would set
+    // `pointConflict` in the legacy builder). Category strings that `parseDate` would
+    // reinterpret are left to the legacy path.
+    let rows = body.rows();
+    let mut row_categories: Vec<Option<&str>> = Vec::with_capacity(rows.len());
+    let mut category_keys: Vec<&str> = Vec::new();
+    let mut category_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for row in rows {
+        match row.data.get(x_index) {
+            None | Some(Value::Null) => {
+                row_categories.push(None);
+            }
+            Some(Value::String(text)) => {
+                if parse_date_ms_str(text).is_some() || !category_seen.insert(text.as_str()) {
+                    return Ok(None);
+                }
+                category_keys.push(text.as_str());
+                row_categories.push(Some(text.as_str()));
+            }
+            _ => return Ok(None),
+        }
+    }
+    for (row, category) in rows.iter().zip(row_categories.iter()) {
+        if category.is_none() {
+            continue;
+        }
+        for draft in &y_drafts {
+            match row.data.get(draft.index) {
+                None | Some(Value::Null) | Some(Value::Number(_)) => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    // `categories.sort_by(|a, b| collator_cmp(&a.to_string(), &b.to_string()))` — the legacy
+    // sort compares the JSON representation of the `Value::String`s.
+    let mut sorted_categories: Vec<(&str, String)> = category_keys
+        .iter()
+        .map(|text| (*text, serde_json::to_string(text).unwrap_or_default()))
+        .collect();
+    sorted_categories.sort_by(|left, right| collator_cmp(&left.1, &right.1));
+    let mut category_position: HashMap<&str, usize> = HashMap::with_capacity(sorted_categories.len());
+    for (position, (text, _)) in sorted_categories.iter().enumerate() {
+        category_position.insert(*text, position);
+    }
+    let mut values: Vec<Vec<Option<f64>>> = vec![vec![None; sorted_categories.len()]; y_drafts.len()];
+    for (row, category) in rows.iter().zip(row_categories.iter()) {
+        let Some(category) = category else { continue };
+        let Some(&position) = category_position.get(category) else { continue };
+        for (draft_index, draft) in y_drafts.iter().enumerate() {
+            if let Some(Value::Number(number)) = row.data.get(draft.index) {
+                values[draft_index][position] = number.as_f64();
+            }
+        }
+    }
+
+    let categories: Vec<String> = sorted_categories
+        .iter()
+        .map(|(text, _)| {
+            if text.is_empty() {
+                "Null".to_string()
+            } else {
+                (*text).to_string()
+            }
+        })
+        .collect();
+    let (_, palette) = get_colors_settings(
+        config.get("colorsConfig").unwrap_or(&Value::Null),
+        None,
+        default_palette_id,
+    );
+    let color = get_color(0, &palette);
+    let nulls = if is_bar_x {
+        ""
+    } else if visualization_id == "area" {
+        "as-0"
+    } else {
+        "connect"
+    };
+
+    let mut series: Vec<crate::graph_view::SimpleSeriesView> = Vec::with_capacity(y_drafts.len());
+    for (index, draft) in y_drafts.iter().enumerate() {
+        let tooltip = chartkit_formatting_of(&get_format_options(draft.item), &draft.data_type);
+        let points: Vec<crate::graph_view::SimplePoint> = values[index]
+            .iter()
+            .enumerate()
+            .map(|(x, y)| crate::graph_view::SimplePoint { x, y: *y })
+            .collect();
+        let connect_nulls = if is_bar_x || points.len() > 1 {
+            Some(nulls == "connect")
+        } else {
+            None
+        };
+        series.push(crate::graph_view::SimpleSeriesView {
+            title: draft.title.clone(),
+            field_title: draft.field_title.clone(),
+            tooltip,
+            connect_nulls,
+            dash_style: (visualization_id == "line").then_some("Solid"),
+            color: color.clone(),
+            formatted_name: if is_bar_x { None } else { Some(String::new()) },
+            with_shape_guid: !is_bar_x,
+            points,
+        });
+    }
+    // `getSortedLineKeys` with no explicit sort: collator order of the series keys.
+    series.sort_by(|left, right| collator_cmp(&left.title, &right.title));
+    Ok(Some(crate::graph_view::SimpleGraphView { series, categories }))
+}
+
 pub fn build_data(config: &Value, fetched: &[GraphFetched], default_palette_id: &str) -> Result<Value, String> {
     let no_visualization = json!({});
     let visualization = config.get("visualization").unwrap_or(&no_visualization);
@@ -4974,29 +5298,7 @@ pub fn finish(prepared: &mut GraphPrepared, fetched: &[GraphFetched], default_pa
     // Borrow the prepared config: the old `prepared.config.clone()` deep-copied the whole
     // wizard config (all placeholders, axes, formatting) on every graph request.
     let config = &prepared.config;
-    let mut output_config = build_config_from_server_config(config, &prepared.params);
-    merge_json(&mut output_config, config_override(config));
-    if !prepared.drill_down.is_null() {
-        let mut drill_down = Map::new();
-        drill_down.insert(
-            "breadcrumbs".to_string(),
-            prepared.drill_down.get("breadcrumbs").cloned().unwrap_or_else(|| json!([])),
-        );
-        let data_type = prepared
-            .drill_down
-            .get("fields")
-            .and_then(Value::as_array)
-            .and_then(|fields| fields.get(prepared.drill_down.get("level").and_then(Value::as_u64).unwrap_or(0) as usize))
-            .map(|field| s(field, "data_type"))
-            .unwrap_or("");
-        let date_format = if data_type == "datetime" || data_type == "genericdatetime" {
-            "YYYY-MM-DDTHH:mm:ss"
-        } else {
-            "YYYY-MM-DD"
-        };
-        drill_down.insert("dateFormat".to_string(), json!(date_format));
-        output_config["drillDown"] = Value::Object(drill_down);
-    }
+    let output_config = graph_output_config(prepared);
     let data = build_data(config, fetched, default_palette_id)?;
     let no_graphs = Value::Array(Vec::new());
     let library = build_library(config, data.get("graphs").unwrap_or(&no_graphs))?;
@@ -5040,6 +5342,95 @@ pub fn finish(prepared: &mut GraphPrepared, fetched: &[GraphFetched], default_pa
         config: output_config,
         library,
         sources: Value::Object(sources),
+    })
+}
+
+/// `config` member of a finished graph: the base config overridden by the preparer pieces.
+fn graph_output_config(prepared: &GraphPrepared) -> Value {
+    let config = &prepared.config;
+    let mut output_config = build_config_from_server_config(config, &prepared.params);
+    merge_json(&mut output_config, config_override(config));
+    if !prepared.drill_down.is_null() {
+        let mut drill_down = Map::new();
+        drill_down.insert(
+            "breadcrumbs".to_string(),
+            prepared.drill_down.get("breadcrumbs").cloned().unwrap_or_else(|| json!([])),
+        );
+        let data_type = prepared
+            .drill_down
+            .get("fields")
+            .and_then(Value::as_array)
+            .and_then(|fields| fields.get(prepared.drill_down.get("level").and_then(Value::as_u64).unwrap_or(0) as usize))
+            .map(|field| s(field, "data_type"))
+            .unwrap_or("");
+        let date_format = if data_type == "datetime" || data_type == "genericdatetime" {
+            "YYYY-MM-DDTHH:mm:ss"
+        } else {
+            "YYYY-MM-DD"
+        };
+        drill_down.insert("dateFormat".to_string(), json!(date_format));
+        output_config["drillDown"] = Value::Object(drill_down);
+    }
+    output_config
+}
+
+/// Non-data half of [`finish`] for the typed simple view: the same config, library and sources.
+/// The simple gate has no segments, so `build_library` does not read the graphs; the SQL
+/// inspector query comes from the typed blocks, and request bodies move into `sources`.
+pub fn finish_simple_typed(
+    prepared: &mut GraphPrepared,
+    body: &crate::typed_data::ResultBody,
+    status: u16,
+    latency: f64,
+    size: u64,
+    data: GraphData,
+) -> Result<GraphFinished, String> {
+    if prepared.requests.len() != 1 {
+        return Err("graph: typed simple view expects one source".to_string());
+    }
+    let output_config = graph_output_config(prepared);
+    let no_graphs = Value::Array(Vec::new());
+    let library = build_library(&prepared.config, &no_graphs)?;
+    let query = body
+        .blocks()
+        .iter()
+        .filter_map(|block| block.query.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut sources = Map::new();
+    for request in prepared.requests.iter_mut() {
+        let mut source = Map::new();
+        source.insert("sourceId".to_string(), json!(request.key));
+        source.insert("sourceType".to_string(), json!("bi_datasets"));
+        source.insert("status".to_string(), json!(status));
+        source.insert("latency".to_string(), json!(latency));
+        source.insert("size".to_string(), json!(size));
+        source.insert("datasetId".to_string(), json!(request.dataset));
+        source.insert("data".to_string(), std::mem::take(&mut request.body));
+        if !query.is_empty() {
+            source.insert("info".to_string(), json!({"query": query}));
+        }
+        sources.insert(request.key.clone(), Value::Object(source));
+    }
+    Ok(GraphFinished {
+        data,
+        config: output_config,
+        library,
+        sources: Value::Object(sources),
+    })
+}
+
+/// The small metadata members of a typed `/result` body the rest of the graph pipeline still
+/// reads after the typed fast path (fields for `chart_params`/`extra`, blocks for the SQL
+/// inspector). Rows are not included: the row limit was checked on the typed body already.
+pub fn result_body_meta(body: &crate::typed_data::ResultBody) -> Value {
+    let fields = serde_json::to_value(body.fields()).unwrap_or_else(|_| Value::Array(Vec::new()));
+    let blocks = serde_json::to_value(body.blocks()).unwrap_or_else(|_| Value::Array(Vec::new()));
+    json!({
+        "fields": fields,
+        "blocks": blocks,
+        "notifications": body.notifications(),
+        "data_export_forbidden": body.data_export_forbidden(),
     })
 }
 
@@ -5464,4 +5855,216 @@ mod graph_remainder_tests {
         #[cfg(feature = "alloc-profile")]
         eprintln!("alloc-profile runs: {allocation_snapshots:?}");
     }
+
+    fn simple_config(visualization: &str, series: usize) -> Value {
+        let y_items: Vec<Value> = (0..series)
+            .map(|index| {
+                json!({
+                    "guid": format!("y{index}"),
+                    "title": format!("y{index}"),
+                    "data_type": "integer",
+                    "type": "MEASURE",
+                    "id": format!("y{index}"),
+                })
+            })
+            .collect();
+        json!({
+            "version": "15",
+            "datasetsIds": ["demo"],
+            "visualization": {
+                "id": visualization,
+                "placeholders": [
+                    {"id": "x", "items": [
+                        {"guid": "x", "title": "x", "data_type": "string", "type": "DIMENSION", "id": "x"}
+                    ]},
+                    {"id": "y", "items": y_items},
+                ],
+            },
+            "colors": [], "shapes": [], "segments": [], "labels": [], "sort": [],
+            "filters": [], "links": [], "extraSettings": {},
+        })
+    }
+
+    fn typed_simple_response(
+        series: usize,
+        categories: &[&str],
+        values: &[Vec<Option<i64>>],
+    ) -> dl_api::ResultResponse {
+        let mut fields = vec![json!({
+            "legend_item_id": 0, "id": "x", "title": "x", "data_type": "string",
+            "field_type": "DIMENSION", "item_type": "field", "role_spec": {"role": "row"}
+        })];
+        for index in 0..series {
+            fields.push(json!({
+                "legend_item_id": index + 1, "id": format!("y{index}"), "title": format!("y{index}"),
+                "data_type": "integer", "field_type": "MEASURE", "item_type": "field",
+                "role_spec": {"role": "measure"}
+            }));
+        }
+        let legend: Vec<i64> = (0..=series as i64).collect();
+        let rows: Vec<Value> = categories
+            .iter()
+            .enumerate()
+            .map(|(category_index, category)| {
+                let mut data = vec![json!(category)];
+                for series_index in 0..series {
+                    data.push(match values[category_index][series_index] {
+                        Some(value) => json!(value),
+                        None => Value::Null,
+                    });
+                }
+                json!({"data": data, "legend": &legend})
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "fields": fields,
+            "result_data": [{"rows": rows}],
+            "blocks": [{"block_id": 0, "query": "select 1"}],
+            "notifications": [],
+            "data_export": {"background": {"allowed": true, "reason": null}, "basic": {"allowed": true, "reason": null}},
+            "data_export_forbidden": false
+        }))
+        .expect("typed simple result response")
+    }
+
+    fn assert_classic_simple_parity(config: &Value, response: &dl_api::ResultResponse) {
+        let body = crate::typed_data::ResultBody::new(response.clone());
+        let view = build_simple_view_typed(config, &body, "classic20")
+            .expect("typed build")
+            .expect("simple gate");
+        let typed = serde_json::to_value(&view).expect("typed serialize");
+        let fetched = vec![line_fetched(serde_json::to_value(response).expect("legacy body"))];
+        let legacy = build_data(config, &fetched, "classic20").expect("legacy data");
+        assert_eq!(typed, legacy);
+    }
+
+    #[test]
+    fn simple_typed_views_match_legacy_for_line_area_column() {
+        let line_values = vec![
+            vec![Some(1), Some(10), None],
+            vec![None, Some(20), Some(2)],
+            vec![Some(3), None, Some(100)],
+            vec![Some(4), Some(40), Some(-5)],
+        ];
+        assert_classic_simple_parity(
+            &simple_config("line", 3),
+            &typed_simple_response(3, &["b", "a", "c", "d"], &line_values),
+        );
+
+        let two_values = vec![
+            vec![Some(1), None],
+            vec![None, Some(20)],
+            vec![Some(3), Some(4)],
+            vec![Some(40), Some(-5)],
+        ];
+        for visualization in ["area", "column"] {
+            assert_classic_simple_parity(
+                &simple_config(visualization, 2),
+                &typed_simple_response(2, &["b", "a", "c", "d"], &two_values),
+            );
+        }
+    }
+
+    #[test]
+    fn simple_gravity_typed_views_match_legacy_for_line_area_column() {
+        let values = vec![
+            vec![Some(1), None],
+            vec![None, Some(20)],
+            vec![Some(3), Some(4)],
+            vec![Some(40), Some(-5)],
+        ];
+        for (visualization, kind) in [
+            ("line", crate::gravity_line::Kind::Line),
+            ("area", crate::gravity_line::Kind::Area),
+            ("column", crate::gravity_line::Kind::BarX),
+        ] {
+            let config = simple_config(visualization, 2);
+            let response = typed_simple_response(2, &["b", "a", "c", "d"], &values);
+            let body = crate::typed_data::ResultBody::new(response.clone());
+            let view = build_simple_view_typed(&config, &body, "classic20")
+                .expect("typed build")
+                .expect("simple gate");
+            let typed = crate::gravity_line::convert_simple_typed(&config, &view, kind)
+                .expect("typed gravity view");
+            let fetched = vec![line_fetched(serde_json::to_value(&response).expect("legacy body"))];
+            let classic = build_data(&config, &fetched, "classic20").expect("legacy classic");
+            let titles = std::collections::HashMap::new();
+            let legacy = match visualization {
+                "line" => crate::gravity_line::convert(&config, &classic, &titles),
+                "area" => crate::gravity_line::convert_area(&config, &classic, visualization, &titles),
+                _ => crate::gravity_line::convert_bar_x(&config, &classic, visualization, &titles),
+            }
+            .expect("legacy gravity view");
+            assert_eq!(
+                serde_json::to_value(&typed).expect("typed serialize"),
+                legacy,
+                "gravity parity {visualization}"
+            );
+        }
+    }
+
+    #[test]
+    fn simple_gate_rejects_complex_shapes_and_response_fallbacks() {
+        let config = simple_config("line", 1);
+        assert!(simple_graph_gate(&config, "line"));
+        let mut with_colors = config.clone();
+        with_colors["colors"] = json!([{"guid": "y0"}]);
+        assert!(!simple_graph_gate(&with_colors, "line"));
+        let mut with_layers = config.clone();
+        with_layers["visualization"]["layers"] = json!([{"id": "line"}]);
+        assert!(!simple_graph_gate(&with_layers, "line"));
+        let mut with_settings = config.clone();
+        with_settings["visualization"]["placeholders"][1]["settings"] = json!({"nulls": "as-0"});
+        assert!(!simple_graph_gate(&with_settings, "line"));
+        assert!(!simple_graph_gate(&config, "area100p"));
+        assert!(!simple_graph_gate(&config, "column100p"));
+
+        // Response-level fallback: duplicate categories would set `pointConflict` in legacy.
+        let body = crate::typed_data::ResultBody::new(typed_simple_response(
+            1,
+            &["a", "a"],
+            &[vec![Some(1)], vec![Some(2)]],
+        ));
+        assert!(build_simple_view_typed(&config, &body, "classic20").unwrap().is_none());
+
+        // A date-like string category takes the date-format branch in the legacy builder.
+        let body = crate::typed_data::ResultBody::new(typed_simple_response(
+            1,
+            &["2020-01-02", "b"],
+            &[vec![Some(1)], vec![Some(2)]],
+        ));
+        assert!(build_simple_view_typed(&config, &body, "classic20").unwrap().is_none());
+    }
+
+    #[test]
+    fn simple_typed_finish_matches_legacy_finish() {
+        let config = simple_config("column", 2);
+        let response = typed_simple_response(
+            2,
+            &["b", "a"],
+            &[vec![Some(1), None], vec![Some(2), Some(3)]],
+        );
+        let body = crate::typed_data::ResultBody::new(response.clone());
+        let request_body = json!({"fields": [{"ref": {"type": "id", "id": "x"}}], "with_totals": false});
+        let mut legacy_prepared = line_prepared(config.clone(), request_body.clone());
+        let fetched = vec![line_fetched(serde_json::to_value(&response).unwrap())];
+        let legacy = finish(&mut legacy_prepared, &fetched, "classic20").expect("legacy finish");
+
+        let mut typed_prepared = line_prepared(config.clone(), request_body.clone());
+        let view = build_simple_view_typed(&config, &body, "classic20").unwrap().unwrap();
+        let typed = finish_simple_typed(
+            &mut typed_prepared,
+            &body,
+            200,
+            0.0,
+            0,
+            GraphData::Simple(Box::new(view)),
+        )
+        .expect("typed finish");
+        assert_eq!(typed.config, legacy.config);
+        assert_eq!(typed.library, legacy.library);
+        assert_eq!(typed.sources, legacy.sources);
+        assert_eq!(typed.data.to_value(), legacy.data.to_value());
+    }
+
 }
