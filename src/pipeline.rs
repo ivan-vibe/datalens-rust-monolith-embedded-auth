@@ -6293,8 +6293,25 @@ async fn run_rust_graph(
     // menu throw "Cannot read properties of undefined (reading 'allowed')".
     // Key by the same source id the graph sources use, so one entry per data source.
     let mut data_export = serde_json::Map::new();
+    // Typed simple line/area/column path: keep the single typed `ResultBody` instead of
+    // materializing the wire `Value` (per-row maps and per-point `Value`s) when the gate matches.
+    struct TypedFetchSlot {
+        body: crate::typed_data::ResultBody,
+        status: u16,
+        latency: f64,
+        size: u64,
+        export: Value,
+        key: String,
+        dataset: String,
+    }
+    let typed_single = prepared.requests.len() == 1
+        && crate::graph_engine::simple_graph_gate(&prepared.config, visualization_id)
+        && crate::graph_engine::is_current_config(shared)
+        && !(visualization_id == "area" && crate::d3_area::handles(shared));
+    let mut typed_fetch: Option<TypedFetchSlot> = None;
     for request in &prepared.requests {
         let request_started = std::time::Instant::now();
+        let mut saved_typed = false;
         // v8.2: typed in-process data-api (embedded track) → rebuild the wire `Value` the
         // graph builders consume by moving the typed rows/fields/cells, and take `size` from
         // the typed serialization instead of walking the rebuilt tree. The HTTP fallback is
@@ -6314,13 +6331,35 @@ async fn run_rust_graph(
                     let status = outcome.status;
                     let size = outcome.json_len;
                     let data_export = outcome.data_export;
-                    let Some((body, export)) = outcome.body.into_result_wire_value(data_export) else {
+                    if typed_single && typed_fetch.is_none() {
+                        if let crate::typed_data::DataBody::Result(result_body) = outcome.body {
+                            typed_fetch = Some(TypedFetchSlot {
+                                body: result_body,
+                                status: status.as_u16(),
+                                latency: request_started.elapsed().as_secs_f64() * 1000.0,
+                                size,
+                                export: data_export.clone(),
+                                key: request.key.clone(),
+                                dataset: request.dataset.clone(),
+                            });
+                            saved_typed = true;
+                            (status, Value::Null, size, Some(data_export))
+                        } else if let Some((body, export)) = outcome.body.into_result_wire_value(data_export) {
+                            (status, body, size, Some(export))
+                        } else {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                "graph data-api: unexpected pivot body".to_string(),
+                            ));
+                        }
+                    } else if let Some((body, export)) = outcome.body.into_result_wire_value(data_export) {
+                        (status, body, size, Some(export))
+                    } else {
                         return Err((
                             StatusCode::BAD_GATEWAY,
                             "graph data-api: unexpected pivot body".to_string(),
                         ));
-                    };
-                    (status, body, size, Some(export))
+                    }
                 }
                 crate::data_direct::TypedResult::Failed { status, body } => {
                     if !status.is_success() {
@@ -6363,6 +6402,9 @@ async fn run_rust_graph(
         if let Some(export) = export {
             data_export.insert(request.key.clone(), export);
         }
+        if saved_typed {
+            continue;
+        }
         fetched.push(crate::graph_engine::GraphFetched {
             key: request.key.clone(),
             dataset: request.dataset.clone(),
@@ -6376,8 +6418,75 @@ async fn run_rust_graph(
     let fetch_ended = std::time::Instant::now();
     let latency = fetch_ended.duration_since(fetch_started).as_millis() as u64;
     record_stage("graph.fetch", latency as f64);
+    let finish_started = std::time::Instant::now();
     // `js.ts:487-680`: rows/segments limits checked on the raw data-api rows.
     let rows_limit = graph_rows_limit(visualization_id);
+    let mut finished_typed: Option<crate::graph_engine::GraphFinished> = None;
+    if let Some(slot) = typed_fetch.take() {
+        let typed_rows = slot.body.rows().len();
+        if typed_rows > rows_limit {
+            return Err(rows_oversize(rows_limit, typed_rows));
+        }
+        let simple = crate::graph_engine::build_simple_view_typed(
+            &prepared.config,
+            &slot.body,
+            &state.default_color_palette,
+        )
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        let data = simple.and_then(|view| {
+            let gravity_kind = match visualization_id {
+                "line" if gravity_line_enabled() => Some(crate::gravity_line::Kind::Line),
+                "area" if gravity_area_enabled() => Some(crate::gravity_line::Kind::Area),
+                "column" if gravity_barx_enabled() => Some(crate::gravity_line::Kind::BarX),
+                _ => None,
+            };
+            match gravity_kind {
+                Some(kind) => crate::gravity_line::convert_simple_typed(&prepared.config, &view, kind)
+                    .map(|view| crate::graph_engine::GraphData::Gravity(Box::new(view))),
+                None => Some(crate::graph_engine::GraphData::Simple(Box::new(view))),
+            }
+        });
+        if let Some(data) = data {
+            finished_typed = Some(
+                crate::graph_engine::finish_simple_typed(
+                    &mut prepared,
+                    &slot.body,
+                    slot.status,
+                    slot.latency,
+                    slot.size,
+                    data,
+                )
+                .map_err(|message| (StatusCode::NOT_IMPLEMENTED, message))?,
+            );
+            fetched = vec![crate::graph_engine::GraphFetched {
+                key: slot.key,
+                dataset: slot.dataset,
+                status: slot.status,
+                latency: slot.latency,
+                size: slot.size,
+                body: crate::graph_engine::result_body_meta(&slot.body),
+                data_export: None,
+            }];
+        } else {
+            let Some((body, _export)) =
+                crate::typed_data::DataBody::Result(slot.body).into_result_wire_value(slot.export)
+            else {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "graph data-api: unexpected pivot body".to_string(),
+                ));
+            };
+            fetched.push(crate::graph_engine::GraphFetched {
+                key: slot.key,
+                dataset: slot.dataset,
+                status: slot.status,
+                latency: slot.latency,
+                size: slot.size,
+                body,
+                data_export: None,
+            });
+        }
+    }
     let fetched_rows = fetched.iter().map(|item| result_rows(&item.body)).max().unwrap_or(0);
     if fetched_rows > rows_limit {
         return Err(rows_oversize(rows_limit, fetched_rows));
@@ -6388,9 +6497,10 @@ async fn run_rust_graph(
             return Err(segments_oversize(25, segments));
         }
     }
-    let finish_started = std::time::Instant::now();
     let mut used_classic = prepare_used_classic;
-    let mut finished: crate::graph_engine::GraphFinished = if prepare_used_classic {
+    let mut finished: crate::graph_engine::GraphFinished = if let Some(finished) = finished_typed {
+        finished
+    } else if prepare_used_classic {
         match crate::graph_engine::finish(&mut prepared, &fetched, &state.default_color_palette) {
             Ok(finished) => finished,
             Err(message) => {

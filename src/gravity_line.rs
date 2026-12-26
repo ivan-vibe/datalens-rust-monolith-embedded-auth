@@ -194,7 +194,10 @@ fn chartkit_format_map(source: &Value) -> Value {
 }
 
 fn tooltip_value_format(graph: &Value) -> Option<Value> {
-    let tooltip = graph.get("tooltip")?;
+    tooltip_value_format_of(graph.get("tooltip")?)
+}
+
+fn tooltip_value_format_of(tooltip: &Value) -> Option<Value> {
     if tooltip.get("chartKitFormatting").and_then(Value::as_bool) != Some(true) {
         return None;
     }
@@ -892,6 +895,177 @@ fn convert_kind(
         data["split"] = split;
     }
     Ok(data)
+}
+
+/// Typed gravity `data` for a simple line/area/column chart: the same object [`convert_kind`]
+/// builds from the classic `Value` tree, but the per-point maps are omitted and points stay
+/// typed (`x` category index + `y` number).
+pub fn convert_simple_typed(
+    shared: &Value,
+    classic: &crate::graph_view::SimpleGraphView,
+    kind: Kind,
+) -> Option<crate::graph_view::GravityView> {
+    if !matches!(kind, Kind::Line | Kind::Area | Kind::BarX) {
+        return None;
+    }
+    let extra = shared.get("extraSettings").cloned().unwrap_or_else(|| json!({}));
+    // The simple gate guarantees no extra settings and no labels; bail rather than diverge if
+    // that ever changes.
+    if !extra.as_object().map(Map::is_empty).unwrap_or(false)
+        || shared
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|labels| !labels.is_empty())
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let is_bar_x = matches!(kind, Kind::BarX);
+    let x_field = item(shared, "x")?;
+    let y_field = item(shared, "y")?;
+    let x_kind = data_type(&x_field).to_string();
+    let y_kind = data_type(&y_field).to_string();
+    let x_title = item_title(&x_field).unwrap_or_default();
+    let y_title = item_title(&y_field).unwrap_or_default();
+    let x_format = formatting(&x_field);
+    let y_format = formatting(&y_field);
+
+    let mut series: Vec<crate::graph_view::GravitySeriesView> =
+        Vec::with_capacity(classic.series.len());
+    for graph in &classic.series {
+        let mut points: Vec<crate::graph_view::GravityPoint> =
+            Vec::with_capacity(graph.points.len());
+        for point in &graph.points {
+            let mut y = point.y;
+            if is_bar_x && y.is_none() {
+                y = Some(0.0);
+            }
+            points.push(crate::graph_view::GravityPoint { x: point.x, y });
+        }
+        let mut export_columns: Vec<Value> = vec![
+            export_column(&x_title, x_format.clone(), "x", &x_kind),
+            export_column(&y_title, y_format.clone(), "y", &y_kind),
+        ];
+        if is_bar_x {
+            export_columns[0]["field"] = json!("category");
+        }
+        let series_type = match kind {
+            Kind::Line => "line",
+            Kind::Area | Kind::Area100p => "area",
+            Kind::BarX | Kind::BarX100p => "bar-x",
+        };
+        let stacking = match kind {
+            Kind::Area | Kind::BarX => Some("normal"),
+            Kind::BarX100p => Some("percent"),
+            _ => None,
+        };
+        let null_mode = if is_bar_x {
+            None
+        } else if graph.connect_nulls.unwrap_or(false) {
+            Some("connect")
+        } else {
+            Some("skip")
+        };
+        let series_tooltip = if matches!(kind, Kind::Line | Kind::BarX) {
+            tooltip_value_format_of(&graph.tooltip).map(|value_format| json!({"valueFormat": value_format}))
+        } else {
+            None
+        };
+        series.push(crate::graph_view::GravitySeriesView {
+            name: graph.title.clone(),
+            series_type,
+            stacking,
+            color: Some(graph.color.clone()),
+            null_mode,
+            dash_style: if kind == Kind::Line {
+                graph.dash_style.map(str::to_string)
+            } else {
+                None
+            },
+            data_labels_inside: if is_bar_x { Some(true) } else { None },
+            legend_symbol: kind == Kind::Line,
+            legend_group: graph.title.clone(),
+            tooltip: series_tooltip,
+            y_axis: 0,
+            export_columns: Value::Array(export_columns),
+            points,
+        });
+    }
+
+    let mut tooltip = json!({"enabled": true});
+    tooltip["totals"] = json!({"enabled": true});
+    if !y_format.as_object().map(Map::is_empty).unwrap_or(true) {
+        let mut value_format = y_format.clone();
+        if let Some(object) = value_format.as_object_mut() {
+            object.insert("type".to_string(), json!("number"));
+        }
+        tooltip["valueFormat"] = value_format;
+    } else if is_number_type(&y_kind) {
+        tooltip["valueFormat"] = if y_kind == "integer" || y_kind == "uinteger" {
+            json!({"type": "number"})
+        } else {
+            json!({"type": "number", "precision": 2})
+        };
+    }
+    let mut legend = json!({"html": false});
+    if classic.series.len() <= 1 && matches!(kind, Kind::Area | Kind::BarX) {
+        legend["enabled"] = json!(false);
+    }
+
+    let mut x_axis = json!({
+        "visible": placeholder(shared, "x")
+            .and_then(|p| p.get("settings")?.get("axisVisibility").and_then(Value::as_str).map(|v| v != "hide"))
+            .unwrap_or(true),
+        "labels": {"enabled": axis_labels_enabled(shared, "x")},
+        "title": axis_title(shared, "x"),
+        "grid": {"enabled": axis_grid_enabled(shared, "x")},
+        "ticks": {},
+        "lineColor": "var(--g-color-line-generic)",
+    });
+    if let Some(range_slider) = axis_range_slider(shared) {
+        x_axis["rangeSlider"] = range_slider;
+    }
+    x_axis["type"] = json!("category");
+    x_axis["categories"] = json!(classic.categories);
+    x_axis["labels"]["html"] = json!(false);
+
+    let y_type = if is_date_type(&y_kind) { "datetime" } else { "linear" };
+    let mut y_axis_first = json!({
+        "type": y_type,
+        "visible": true,
+        "labels": {"enabled": axis_labels_enabled(shared, "y")},
+        "title": axis_title(shared, "y"),
+        "grid": {"enabled": axis_grid_enabled(shared, "y")},
+        "ticks": {"pixelInterval": 72},
+        "lineColor": "transparent",
+    });
+    if kind == Kind::Line {
+        y_axis_first["position"] = json!("left");
+    }
+    let (y_min, y_max) = axis_min_max(shared, "y");
+    if let Some(min) = y_min {
+        y_axis_first["min"] = crate::gravity_donut::js_number_from_f64(min);
+    }
+    if let Some(max) = y_max {
+        y_axis_first["max"] = crate::gravity_donut::js_number_from_f64(max);
+    }
+
+    Some(crate::graph_view::GravityView {
+        tooltip,
+        legend,
+        series,
+        x_axis,
+        y_axis: json!([y_axis_first]),
+        series_options: json!({
+            "bar-x": {"barMaxWidth": 50, "barPadding": 0.05, "groupPadding": 0.4, "dataSorting": {"direction": "desc", "key": "name"}},
+            "line": {"lineWidth": 2},
+            "area": {"lineWidth": 2},
+        }),
+        chart: json!({
+            "margin": {"top": 10, "left": 10, "right": 10, "bottom": 15},
+            "zoom": {"enabled": true, "resetButton": {"align": "top-right", "offset": {"x": 2, "y": 30}, "relativeTo": "plot-box"}},
+        }),
+    })
 }
 
 /// Map a series' segment plot index onto its position in the segmented `yAxis` array.
