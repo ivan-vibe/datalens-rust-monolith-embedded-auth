@@ -4097,8 +4097,6 @@ impl StreamTableData<'_> {
                     write_json_value(out, raw)?;
                 } else if column.tree {
                     let text = table_string(raw);
-                    out.extend_from_slice(br#","value":"#);
-                    write_json_string(out, &text)?;
                     if let Ok(parsed) = serde_json::from_str::<Vec<Value>>(&text) {
                         if let Some(last) = parsed.last() {
                             out.extend_from_slice(br#","treeNode":"#);
@@ -4116,7 +4114,13 @@ impl StreamTableData<'_> {
                             )?;
                             out.extend_from_slice(br#","value":"#);
                             write_json_value(out, last)?;
+                        } else {
+                            out.extend_from_slice(br#","value":"#);
+                            write_json_string(out, &text)?;
                         }
+                    } else {
+                        out.extend_from_slice(br#","value":"#);
+                        write_json_string(out, &text)?;
                     }
                 } else if table_is_number_type(&column.data_type) {
                     out.extend_from_slice(br#","type":"number""#);

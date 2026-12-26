@@ -361,27 +361,51 @@ pub struct ValueCell<'a> {
 impl Serialize for ValueCell<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("id", &self.id)?;
+        // The legacy `Map::insert` lets a sparkline option overwrite a same-named fixed
+        // field instead of writing two JSON keys. Skip the fixed slot when the overlay
+        // owns the key; the sparkline loop below writes the winning value last.
+        let shadowed = |key: &str| {
+            self.sparkline
+                .as_deref()
+                .map_or(false, |sparkline| sparkline.options.contains_key(key))
+        };
+        if !shadowed("id") {
+            map.serialize_entry("id", &self.id)?;
+        }
         if let Some(field_id) = self.field_id {
-            map.serialize_entry("fieldId", field_id)?;
+            if !shadowed("fieldId") {
+                map.serialize_entry("fieldId", field_id)?;
+            }
         }
-        match &self.sparkline {
-            Some(sparkline) => map.serialize_entry("value", &sparkline.values)?,
-            None => map.serialize_entry("value", &self.value)?,
+        if !shadowed("value") {
+            match &self.sparkline {
+                Some(sparkline) => map.serialize_entry("value", &sparkline.values)?,
+                None => map.serialize_entry("value", &self.value)?,
+            }
         }
-        map.serialize_entry("colorKey", &self.color_key)?;
-        map.serialize_entry("isTotalCell", &self.is_total_cell)?;
-        map.serialize_entry("css", &self.css)?;
-        match &self.sparkline {
-            Some(_) => map.serialize_entry("type", "sparkline")?,
-            None => {
-                if let Some(cell_type) = self.cell_type {
-                    map.serialize_entry("type", cell_type)?;
+        if !shadowed("colorKey") {
+            map.serialize_entry("colorKey", &self.color_key)?;
+        }
+        if !shadowed("isTotalCell") {
+            map.serialize_entry("isTotalCell", &self.is_total_cell)?;
+        }
+        if !shadowed("css") {
+            map.serialize_entry("css", &self.css)?;
+        }
+        if !shadowed("type") {
+            match &self.sparkline {
+                Some(_) => map.serialize_entry("type", "sparkline")?,
+                None => {
+                    if let Some(cell_type) = self.cell_type {
+                        map.serialize_entry("type", cell_type)?;
+                    }
                 }
             }
         }
         if let Some(formatted) = &self.formatted_value {
-            map.serialize_entry("formattedValue", formatted)?;
+            if !shadowed("formattedValue") {
+                map.serialize_entry("formattedValue", formatted)?;
+            }
         }
         if let Some(bar) = &self.bar {
             if let Some(color) = &bar.bar_color {
@@ -400,10 +424,16 @@ impl Serialize for ValueCell<'_> {
             }
         }
         if let Some(sparkline) = &self.sparkline {
-            map.serialize_entry("dates", &sparkline.dates)?;
+            if !sparkline.options.contains_key("dates") {
+                map.serialize_entry("dates", &sparkline.dates)?;
+            }
             if let Some(secondary) = &sparkline.secondary {
-                map.serialize_entry("secondary", secondary)?;
-                map.serialize_entry("secondaryDates", &sparkline.secondary_dates)?;
+                if !sparkline.options.contains_key("secondary") {
+                    map.serialize_entry("secondary", secondary)?;
+                }
+                if !sparkline.options.contains_key("secondaryDates") {
+                    map.serialize_entry("secondaryDates", &sparkline.secondary_dates)?;
+                }
             }
             for (key, value) in sparkline.options {
                 map.serialize_entry(key, value)?;

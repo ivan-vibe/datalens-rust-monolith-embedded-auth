@@ -5182,6 +5182,11 @@ pub fn build_simple_view_typed(
         None,
         default_palette_id,
     );
+    if category_keys.is_empty() {
+        // Legacy never creates a line draft when every x is null: it returns `graphs: []`.
+        // Fall back to the reference builder for that shape.
+        return Ok(None);
+    }
     let color = get_color(0, &palette);
     let nulls = if is_bar_x {
         ""
