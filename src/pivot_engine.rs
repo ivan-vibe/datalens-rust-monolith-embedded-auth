@@ -906,6 +906,177 @@ struct PivotBars {
     column_values: Vec<Value>,
 }
 
+/// Bars overlay of one typed field, compiled once from `barsSettings` instead of
+/// deep-cloning the settings / color settings and re-resolving the palette per cell.
+struct TypedBarPlan {
+    options: std::sync::Arc<Map<String, Value>>,
+    show_in_totals: bool,
+    color: TypedBarColor,
+}
+
+enum TypedBarColor {
+    None,
+    Fixed(Option<String>),
+    TwoColor {
+        positive: Option<String>,
+        negative: Option<String>,
+    },
+    Gradient(TypedBarGradient),
+}
+
+/// The value-independent part of `getGradientBarColor`: colors, thresholds and scale.
+struct TypedBarGradient {
+    gradient_type: String,
+    colors: Vec<Rgb>,
+    min: f64,
+    range: f64,
+    range_middle_ratio: f64,
+}
+
+impl TypedBarGradient {
+    fn new(settings: &Value, column_values: &[Value]) -> Self {
+        let gradient_type = settings
+            .get("gradientType")
+            .and_then(Value::as_str)
+            .unwrap_or("2-point");
+        let gradient_id = settings
+            .get("palette")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let reversed = settings
+            .get("reversed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut colors: Vec<Rgb> = gradient_colors(gradient_type, gradient_id)
+            .iter()
+            .map(|hex| hex_to_rgb(hex))
+            .collect();
+        if reversed {
+            colors.reverse();
+        }
+        let empty = Value::Null;
+        let thresholds = settings.get("thresholds").unwrap_or(&empty);
+        let (auto_min, auto_max) = bar_min_max(column_values);
+        let manual = thresholds.get("mode").and_then(Value::as_str) == Some("manual");
+        let number = |value: Option<&Value>, fallback: f64| match value {
+            Some(Value::Null) => 0.0,
+            Some(other) => number_value(other).unwrap_or(fallback),
+            None => fallback,
+        };
+        let max = if manual && thresholds.get("max").is_some() {
+            number(thresholds.get("max"), auto_max)
+        } else {
+            auto_max
+        };
+        let min = if manual && thresholds.get("min").is_some() {
+            number(thresholds.get("min"), auto_min)
+        } else {
+            auto_min
+        };
+        let range = max - min;
+        let mid = if manual && thresholds.get("mid").is_some() {
+            number(thresholds.get("mid"), range / 2.0)
+        } else {
+            range / 2.0
+        };
+        let range_middle = if mid == range / 2.0 { mid } else { mid - min };
+        let range_middle_ratio = if range == 0.0 {
+            0.0
+        } else {
+            range_middle / range
+        };
+        Self {
+            gradient_type: gradient_type.to_string(),
+            colors,
+            min,
+            range,
+            range_middle_ratio,
+        }
+    }
+
+    /// `getGradientBarColor` for one value; empty means no `barColor` is emitted.
+    fn color(&self, row_value: &Value) -> String {
+        let delta = if self.range == 0.0 {
+            0.5
+        } else {
+            match number_value(row_value) {
+                Some(value) => ((value - self.min) / self.range).clamp(0.0, 1.0),
+                None => return String::new(),
+            }
+        };
+        if self.colors.len() < 2 {
+            return String::new();
+        }
+        rgb_color_value(
+            delta,
+            &self.gradient_type,
+            self.range_middle_ratio,
+            &self.colors,
+        )
+    }
+}
+
+impl TypedBarPlan {
+    fn new(field: &SimpleField<'_>, column_values: &[Value]) -> Self {
+        let empty = Value::Null;
+        let settings = field.bars_settings.unwrap_or(&empty);
+        let color_settings = settings
+            .pointer("/colorSettings/settings")
+            .unwrap_or(&empty);
+        let color_type = settings
+            .pointer("/colorSettings/colorType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let color_index = |key: &str| color_settings.get(key).and_then(Value::as_i64);
+        let color = |key: &str| color_settings.get(key).and_then(Value::as_str);
+        let palette_colors = || {
+            let palette = color_settings
+                .get("palette")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            select_server_palette(palette, "default20")
+        };
+        let color = match color_type {
+            "one-color" => TypedBarColor::Fixed(palette_color(
+                &palette_colors(),
+                color_index("colorIndex"),
+                color("color"),
+                0,
+            )),
+            "two-color" => {
+                let colors = palette_colors();
+                TypedBarColor::TwoColor {
+                    positive: palette_color(
+                        &colors,
+                        color_index("positiveColorIndex"),
+                        color("positiveColor"),
+                        2,
+                    ),
+                    negative: palette_color(
+                        &colors,
+                        color_index("negativeColorIndex"),
+                        color("negativeColor"),
+                        1,
+                    ),
+                }
+            }
+            "gradient" => TypedBarColor::Gradient(TypedBarGradient::new(
+                color_settings,
+                column_values,
+            )),
+            _ => TypedBarColor::None,
+        };
+        Self {
+            options: std::sync::Arc::new(bar_view_options(settings, column_values)),
+            show_in_totals: settings
+                .get("showBarsInTotals")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            color,
+        }
+    }
+}
+
 /// `TableFieldBackgroundSettings` of one field (`settingsByField[guid].backgroundSettings`).
 struct FieldBackground {
     settings: Value,
@@ -3800,16 +3971,50 @@ fn get_row_cell_metadata(
     Ok(Value::Object(cell))
 }
 
+/// One sparkline series plus the three view options the overlay reads, resolved once per
+/// field instead of hashing the options map for every value cell.
+#[derive(Clone, Copy)]
+struct SparklinePlan<'a> {
+    series: &'a PivotSparklineSeries,
+    limit_to_column: bool,
+    sort_guid: Option<&'a str>,
+    sort_desc: bool,
+}
+
+impl<'a> SparklinePlan<'a> {
+    fn new(series: &'a PivotSparklineSeries) -> Self {
+        Self {
+            series,
+            limit_to_column: series
+                .options
+                .get("limitToColumn")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            sort_guid: series
+                .options
+                .get("sparklineSortGuid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty()),
+            sort_desc: series
+                .options
+                .get("sparklineSortDirection")
+                .and_then(Value::as_str)
+                == Some("desc"),
+        }
+    }
+}
+
 /// The sparkline overlay [`apply_pivot_sparkline`] puts on a value cell, built from the
 /// pipeline's `PivotSparklines` series. `None` means the legacy function would leave the
 /// cell alone (no series for this row/column, or the column period filtered it away).
 fn sparkline_overlay<'a>(
-    series: &'a PivotSparklineSeries,
+    plan: &SparklinePlan<'a>,
     guid: &str,
     row_key: &str,
     column_key: &str,
     column_range: Option<(chrono::NaiveDate, chrono::NaiveDate)>,
 ) -> Option<SparklineCell<'a>> {
+    let series = plan.series;
     let full_key = if column_key.is_empty() {
         row_key.to_string()
     } else {
@@ -3819,12 +4024,7 @@ fn sparkline_overlay<'a>(
         .rows
         .get(&full_key)
         .or_else(|| series.rows.get(row_key))?;
-    let limit_to_column = series
-        .options
-        .get("limitToColumn")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let limited = column_range.filter(|_| limit_to_column);
+    let limited = column_range.filter(|_| plan.limit_to_column);
     let (dates, values) = match limited {
         Some((start, end)) => {
             let mut kept_dates = Vec::new();
@@ -3854,18 +4054,8 @@ fn sparkline_overlay<'a>(
         }
         None => (dates.clone(), values.clone()),
     };
-    let sort_guid = series
-        .options
-        .get("sparklineSortGuid")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
-    let sort_desc = series
-        .options
-        .get("sparklineSortDirection")
-        .and_then(Value::as_str)
-        == Some("desc");
     let (mut dates, mut values) = (dates, values);
-    if sort_guid == Some(guid) {
+    if plan.sort_guid == Some(guid) {
         let mut pairs: Vec<(String, Value)> =
             dates.iter().cloned().zip(values.iter().cloned()).collect();
         pairs.sort_by(|left, right| {
@@ -3878,7 +4068,7 @@ fn sparkline_overlay<'a>(
             let ordering = to_number(&left.1)
                 .partial_cmp(&to_number(&right.1))
                 .unwrap_or(std::cmp::Ordering::Equal);
-            if sort_desc {
+            if plan.sort_desc {
                 ordering.reverse()
             } else {
                 ordering
@@ -5233,13 +5423,13 @@ fn typed_map_columns_to_head<'a>(
         index: usize,
         map: &mut Vec<TypedHeadItem<'a>>,
     ) {
-        let mut unique_headers: Vec<String> = Vec::with_capacity(columns.len());
+        let mut key_positions: HashMap<String, usize> = HashMap::with_capacity(columns.len());
         let mut temp: Vec<(
-            String,
             &'a dl_api::dto::PivotCell,
             &'a dl_api::dto::PivotHeaderInfo,
-            Vec<bool>,
+            Vec<usize>,
         )> = Vec::with_capacity(columns.len());
+        let mut last_key: Option<String> = None;
         for (row_index, (levels, meta)) in columns.iter().enumerate() {
             let Some(level) = levels.get(index) else {
                 continue;
@@ -5260,38 +5450,27 @@ fn typed_map_columns_to_head<'a>(
                 None
             };
             let mut key = format!("_{}__{}", typed_head_cell_key(first), index);
-            let existing = temp.iter().position(|(existing_key, ..)| *existing_key == key);
-            if existing.is_some() && (levels.len() == 1 || previous_cell != Some(first)) {
+            let existing = key_positions.contains_key(&key);
+            if existing && (levels.len() == 1 || previous_cell != Some(first)) {
                 key = format!("{key}_{row_index}");
-            } else if existing.is_some() && previous_cell == Some(first) {
-                if let Some(last) = unique_headers.last() {
+            } else if existing && previous_cell == Some(first) {
+                if let Some(last) = &last_key {
                     key = last.clone();
                 }
             }
-            if let Some(position) = temp
-                .iter()
-                .position(|(existing_key, ..)| *existing_key == key)
-            {
-                temp[position].3[row_index] = true;
+            if let Some(&position) = key_positions.get(&key) {
+                temp[position].2.push(row_index);
             } else {
-                let mut indexes = vec![false; columns.len()];
-                indexes[row_index] = true;
-                temp.push((key.clone(), first, meta, indexes));
+                key_positions.insert(key.clone(), temp.len());
+                temp.push((first, meta, vec![row_index]));
             }
-            unique_headers.push(key);
+            last_key = Some(key);
         }
-        for (_key, cell, meta, indexes) in temp {
-            let mut sub_columns: Vec<(
+        for (cell, meta, indexes) in temp {
+            let sub_columns: Vec<(
                 &'a [dl_api::dto::PivotCellVector],
                 &'a dl_api::dto::PivotHeaderInfo,
-            )> = Vec::with_capacity(columns.len());
-            sub_columns.extend(
-                columns
-                    .iter()
-                    .zip(indexes.iter())
-                    .filter(|(_, selected)| **selected)
-                    .map(|(entry, _)| *entry),
-            );
+            )> = indexes.iter().map(|row_index| columns[*row_index]).collect();
             let mut sub = Vec::new();
             if sub_columns
                 .iter()
@@ -5759,8 +5938,8 @@ fn typed_pivot_values_by_field(
 fn typed_pivot_bars_by_field(
     ctx: &TypedSimpleContext<'_>,
     values_by_field: &HashMap<String, Vec<Value>>,
-) -> HashMap<String, PivotBars> {
-    let mut bars: HashMap<String, PivotBars> = HashMap::new();
+) -> HashMap<String, TypedBarPlan> {
+    let mut bars: HashMap<String, TypedBarPlan> = HashMap::new();
     for (key, index) in &ctx.field_dict {
         let item = ctx.field_at(*index);
         if item
@@ -5774,15 +5953,8 @@ fn typed_pivot_bars_by_field(
         let Some(guid) = item.id() else {
             continue;
         };
-        let column_values = values_by_field.get(guid).cloned().unwrap_or_default();
-        let bars_settings = item.bars_settings.cloned().unwrap_or_else(|| json!({}));
-        bars.insert(
-            key.to_string(),
-            PivotBars {
-                options: bar_view_options(&bars_settings, &column_values),
-                column_values,
-            },
-        );
+        let column_values = values_by_field.get(guid).map(Vec::as_slice).unwrap_or(&[]);
+        bars.insert(key.to_string(), TypedBarPlan::new(item, column_values));
     }
     bars
 }
@@ -5823,51 +5995,29 @@ fn typed_field_backgrounds(ctx: &TypedSimpleContext<'_>) -> HashMap<String, Fiel
 fn typed_bar_cell_settings(
     field: &SimpleField<'_>,
     row_value: &Value,
-    bars: &PivotBars,
+    bars: &TypedBarPlan,
     is_total_cell: bool,
 ) -> (f64, String, Option<String>, bool) {
-    let bars_settings = field
-        .bars_settings
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let color_settings = bars_settings
-        .pointer("/colorSettings/settings")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let color_type = bars_settings
-        .pointer("/colorSettings/colorType")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let palette = color_settings
-        .get("palette")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let palette_colors = select_server_palette(palette, "default20");
-    let color_index = |key: &str| color_settings.get(key).and_then(Value::as_i64);
-    let color = |key: &str| color_settings.get(key).and_then(Value::as_str);
-    let bar_color = match color_type {
-        "one-color" => palette_color(&palette_colors, color_index("colorIndex"), color("color"), 0),
-        "two-color" => {
-            let positive = number_value(row_value).map(|number| number >= 0.0).unwrap_or(true);
-            if positive {
-                palette_color(&palette_colors, color_index("positiveColorIndex"), color("positiveColor"), 2)
+    let bar_color = match &bars.color {
+        TypedBarColor::None => None,
+        TypedBarColor::Fixed(color) => color.clone(),
+        TypedBarColor::TwoColor { positive, negative } => {
+            if number_value(row_value).map(|number| number >= 0.0).unwrap_or(true) {
+                positive.clone()
             } else {
-                palette_color(&palette_colors, color_index("negativeColorIndex"), color("negativeColor"), 1)
+                negative.clone()
             }
         }
-        "gradient" => Some(bar_gradient_color(&color_settings, &bars.column_values, row_value))
-            .filter(|color| !color.is_empty()),
-        _ => None,
+        TypedBarColor::Gradient(gradient) => {
+            let color = gradient.color(row_value);
+            (!color.is_empty()).then_some(color)
+        }
     };
     let (number, formatted_value) = match number_value(row_value) {
         Some(number) => (number, simple_format_number(field, number).unwrap_or_default()),
         None => (0.0, js_string(row_value)),
     };
-    let show_in_totals = bars_settings
-        .get("showBarsInTotals")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let show_bar = !is_total_cell || show_in_totals;
+    let show_bar = !is_total_cell || bars.show_in_totals;
     (number, formatted_value, bar_color, show_bar)
 }
 
@@ -6008,14 +6158,7 @@ fn typed_colorize_rows_by_field_background(
             let Some(color) = color else {
                 continue;
             };
-            let mut css = cell
-                .css_map
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| cell.css.to_map());
-            css.insert("color".to_string(), json!("#FFF"));
-            css.insert("backgroundColor".to_string(), json!(color));
-            cell.css_map = Some(Box::new(css));
+            cell.css.paint_field_background(color);
         }
     }
 }
@@ -6093,8 +6236,8 @@ fn typed_colorize_rows_by_color_field(
             // `nullMode: "as-0"` reaches hole cells as well: legacy leaves their
             // `{"value": ""}` body and only adds the colorized css.
             let hole_css = match &row.cells[cell_index] {
-                RowCell::Empty => Some(Map::new()),
-                RowCell::EmptyTotals => Some(CellCss::Totals.to_map()),
+                RowCell::Empty => Some(CellCss::Empty),
+                RowCell::EmptyTotals => Some(CellCss::Totals),
                 _ => None,
             };
             if let Some(mut css) = hole_css {
@@ -6102,36 +6245,21 @@ fn typed_colorize_rows_by_color_field(
                 else {
                     continue;
                 };
-                css.insert("backgroundColor".to_string(), json!(background));
-                css.insert("color".to_string(), json!("#FFF"));
-                css.insert("value".to_string(), json_number(color_value));
-                row.cells[cell_index] = RowCell::EmptyColored { css: Box::new(css) };
+                css.paint_gradient(background, json_number(color_value));
+                row.cells[cell_index] = RowCell::EmptyColored { css };
                 continue;
             }
             let RowCell::Value(cell) = &mut row.cells[cell_index] else {
                 continue;
             };
-            if cell
-                .css_map
-                .as_deref()
-                .map(|css| css.contains_key("backgroundColor"))
-                .unwrap_or(false)
-            {
+            if cell.css.is_colored() {
                 continue;
             }
             let Some(background) = gradient_background(color_value, &colors_config, (min, max))
             else {
                 continue;
             };
-            let mut css = cell
-                .css_map
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(|| cell.css.to_map());
-            css.insert("backgroundColor".to_string(), json!(background));
-            css.insert("color".to_string(), json!("#FFF"));
-            css.insert("value".to_string(), json_number(color_value));
-            cell.css_map = Some(Box::new(css));
+            cell.css.paint_gradient(background, json_number(color_value));
         }
     }
 }
@@ -6194,7 +6322,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 .and_then(Value::as_bool)
                 == Some(true)
         });
-        let bars: HashMap<String, PivotBars> = if has_bars {
+        let bars: HashMap<String, TypedBarPlan> = if has_bars {
             let values_by_field = typed_pivot_values_by_field(ctx, rows_data);
             typed_pivot_bars_by_field(ctx, &values_by_field)
         } else {
@@ -6212,6 +6340,13 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 .collect();
             let ranges = sparkline_column_ranges(&keys);
             (keys, ranges)
+        });
+        let sparkline_plans: Option<HashMap<&'a str, SparklinePlan<'a>>> = sparklines.map(|sparklines| {
+            sparklines
+                .by_field
+                .iter()
+                .map(|(guid, series)| (guid.as_str(), SparklinePlan::new(series)))
+                .collect()
         });
 
         // ---- rows ---------------------------------------------------------------
@@ -6438,10 +6573,13 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                 }
                 let mut sparkline = None;
                 if !is_totals_row {
-                    if let (Some(sparklines), Some(guid), Some(row_key)) =
-                        (sparklines, field_id_out, sparkline_row_key.as_deref())
+                    if let (Some(sparkline_plans), Some(guid), Some(row_key)) = (
+                        sparkline_plans.as_ref(),
+                        field_id_out,
+                        sparkline_row_key.as_deref(),
+                    )
                     {
-                        if let Some(series) = sparklines.by_field.get(guid) {
+                        if let Some(plan) = sparkline_plans.get(guid) {
                             let column_key = sparkline_columns
                                 .as_ref()
                                 .and_then(|(keys, _)| keys.get(value_index))
@@ -6451,7 +6589,7 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                                 .as_ref()
                                 .and_then(|(_, ranges)| ranges.get(value_index).copied().flatten());
                             sparkline = sparkline_overlay(
-                                series, guid, row_key, column_key, column_range,
+                                plan, guid, row_key, column_key, column_range,
                             )
                             .map(Box::new);
                         }
@@ -6471,7 +6609,6 @@ impl<'a> TypedSimpleViewBuilder<'a> {
                         CellCss::Empty
                     },
                     is_total_cell: is_totals_row_value,
-                    css_map: None,
                     bar: bar_overlay,
                 }));
             }
@@ -6624,6 +6761,11 @@ impl<'a> TypedSimpleViewBuilder<'a> {
 /// `serde_json::to_value` hop). `Ok(None)` means the fast path does not apply or the
 /// shape is outside the simple view — the caller then materializes the `Value` body
 /// and takes the legacy [`build_data`].
+///
+/// `shared` must already be expanded for drill-down hierarchies (the pipeline does this
+/// with [`expand_hierarchies_for_typed`] and keeps the returned `Value` alive): a raw
+/// hierarchy config deliberately falls back to legacy, because the expanded config has to
+/// outlive this function's borrowed view and only the caller can own it.
 pub fn build_data_view_typed<'a>(
     shared: &'a Value,
     response: &'a dl_api::dto::PivotResponse,
@@ -10999,10 +11141,12 @@ mod pivot_forms_tests {
 
     /// Drill-down hierarchy columns: the data-api response answers for the hierarchy
     /// field of the current `drillDownLevel` (`preprocess_hierarchies`). The pipeline
-    /// expands `shared` with `expand_hierarchies_for_typed` before the typed builder, so
-    /// the root (string) level and level 1 (date) must equal legacy `build_data`.
+    /// (`run_rust_pivot`) expands `shared` with `expand_hierarchies_for_typed` before the
+    /// typed builder and passes the expanded `typed_shared`; the raw hierarchy config must
+    /// stay on legacy. This test pins both halves: root (string) and level 1 (date)
+    /// expanded configs equal legacy `build_data`, raw config returns the fallback.
     #[test]
-    fn hierarchy_drilldown_typed_fast_path_matches_legacy() {
+    fn hierarchy_requires_pipeline_expansion_and_expanded_shared_takes_typed_fast_path() {
         let shared = drill_shared();
         let cases = [
             (

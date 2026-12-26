@@ -12,9 +12,10 @@
 //! streams straight into the response buffer with `serde_json`, so no intermediate `Map`
 //! or `Value` tree is built per cell.
 //!
-//! The legacy `Value` builder stays the reference for anything the simple view does not
-//! model (totals, annotations, bars, nested column headers, ...): the fast
-//! path only runs when every field it would emit is represented here.
+//! The legacy `Value` builder stays the reference and fallback for shapes the view/gate
+//! does not model (unsupported settings, a raw hierarchy shared config, malformed DTO
+//! fixtures). Everything the simple view models (totals, annotations, bars, sparklines,
+//! nested column headers, ...) is compared 1:1 with it by `pivot_engine`'s parity tests.
 
 use serde::ser::{SerializeMap, Serializer};
 use serde::Serialize;
@@ -64,67 +65,131 @@ fn serialize_json_number<S: Serializer>(value: f64, serializer: S) -> Result<S::
     serializer.serialize_f64(value)
 }
 
-/// The `css` object of a fast-path cell: `{}`, the inline-sort pointer or the totals style.
+/// The base `css` object of a fast-path cell: `{}`, the inline-sort pointer or a totals
+/// style. Kept separate from [`CellCss`] so a colored cell stores it inline instead of
+/// boxed: colors replace the old per-cell `serde_json::Map` clone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellCssBase {
+    Empty,
+    Cursor,
+    Totals,
+    TotalsCursor,
+}
+
+impl CellCssBase {
+    fn entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        match self {
+            Self::Empty => {}
+            Self::Cursor => map.serialize_entry("cursor", "pointer")?,
+            Self::Totals => {
+                map.serialize_entry("background-color", TABLE_TOTALS_BG)?;
+                map.serialize_entry("font-weight", &500)?;
+            }
+            Self::TotalsCursor => {
+                map.serialize_entry("background-color", TABLE_TOTALS_BG)?;
+                map.serialize_entry("font-weight", &500)?;
+                map.serialize_entry("cursor", "pointer")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `css` object of a fast-path cell: `{}`, the inline-sort pointer, the totals style,
+/// or the base style plus the colors overlay. `Colored` replaces the old per-cell
+/// `serde_json::Map` clone: the base is a small enum, the values are owned strings (no map
+/// allocation).
+#[derive(Debug, Clone)]
 pub enum CellCss {
     Empty,
     Cursor,
     Totals,
     /// Totals style plus the inline-sort pointer.
     TotalsCursor,
+    /// `base` css plus the colors overlay: `backgroundColor`, `color: "#FFF"` and the
+    /// numeric css `value` of the chart-wide colors gradient (absent for a field
+    /// background). Key order matches the legacy merge: base, then
+    /// `backgroundColor`/`color`/`value` for a gradient, `color`/`backgroundColor` for a
+    /// field background.
+    Colored {
+        base: CellCssBase,
+        background: String,
+        value: Option<Value>,
+    },
 }
 
 /// `TABLE_TOTALS_BG` (`helpers/totals.ts`).
 const TABLE_TOTALS_BG: &str = "var(--g-color-base-generic)";
 
 impl CellCss {
-    /// The object the enum serializes to; used to merge the color overlays in.
-    pub fn to_map(self) -> serde_json::Map<String, Value> {
-        let mut map = serde_json::Map::new();
+    fn base(&self) -> CellCssBase {
+        match self {
+            Self::Empty => CellCssBase::Empty,
+            Self::Cursor => CellCssBase::Cursor,
+            Self::Totals => CellCssBase::Totals,
+            Self::TotalsCursor => CellCssBase::TotalsCursor,
+            Self::Colored { base, .. } => *base,
+        }
+    }
+
+    /// Whether a colors overlay (field background or chart-wide gradient) painted this
+    /// css. The gradient pass leaves a field-background cell alone, like legacy.
+    pub fn is_colored(&self) -> bool {
+        matches!(self, Self::Colored { .. })
+    }
+
+    /// Merge a field-background `css` overlay: `color` then `backgroundColor`.
+    pub fn paint_field_background(&mut self, background: String) {
+        *self = Self::Colored {
+            base: self.base(),
+            background,
+            value: None,
+        };
+    }
+
+    /// Merge the chart-wide colors gradient (`color` annotation / nullMode as-0):
+    /// `backgroundColor`, `color` and the numeric css `value`.
+    pub fn paint_gradient(&mut self, background: String, value: Value) {
+        *self = Self::Colored {
+            base: self.base(),
+            background,
+            value: Some(value),
+        };
+    }
+
+    fn entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         match self {
             Self::Empty => {}
-            Self::Cursor => {
-                map.insert("cursor".to_string(), serde_json::json!("pointer"));
-            }
-            Self::Totals => {
-                map.insert(
-                    "background-color".to_string(),
-                    serde_json::json!(TABLE_TOTALS_BG),
-                );
-                map.insert("font-weight".to_string(), serde_json::json!(500));
-            }
-            Self::TotalsCursor => {
-                map.insert(
-                    "background-color".to_string(),
-                    serde_json::json!(TABLE_TOTALS_BG),
-                );
-                map.insert("font-weight".to_string(), serde_json::json!(500));
-                map.insert("cursor".to_string(), serde_json::json!("pointer"));
+            Self::Cursor => CellCssBase::Cursor.entries(map)?,
+            Self::Totals => CellCssBase::Totals.entries(map)?,
+            Self::TotalsCursor => CellCssBase::TotalsCursor.entries(map)?,
+            Self::Colored {
+                base,
+                background,
+                value,
+            } => {
+                base.entries(map)?;
+                match value {
+                    Some(value) => {
+                        map.serialize_entry("backgroundColor", background)?;
+                        map.serialize_entry("color", "#FFF")?;
+                        map.serialize_entry("value", value)?;
+                    }
+                    None => {
+                        map.serialize_entry("color", "#FFF")?;
+                        map.serialize_entry("backgroundColor", background)?;
+                    }
+                }
             }
         }
-        map
+        Ok(())
     }
 }
 
 impl Serialize for CellCss {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(match self {
-            Self::Empty => 0,
-            Self::Cursor => 1,
-            Self::Totals => 2,
-            Self::TotalsCursor => 3,
-        }))?;
-        match self {
-            Self::Empty => {}
-            Self::Cursor => map.serialize_entry("cursor", "pointer")?,
-            Self::Totals | Self::TotalsCursor => {
-                map.serialize_entry("background-color", TABLE_TOTALS_BG)?;
-                map.serialize_entry("font-weight", &500)?;
-                if matches!(self, Self::TotalsCursor) {
-                    map.serialize_entry("cursor", "pointer")?;
-                }
-            }
-        }
+        let mut map = serializer.serialize_map(None)?;
+        self.entries(&mut map)?;
         map.end()
     }
 }
@@ -271,8 +336,9 @@ pub struct SparklineCell<'a> {
 pub struct BarCell {
     pub show_bar: bool,
     pub bar_color: Option<String>,
-    /// `bar_view_options` — cloned into every bar cell like the legacy metadata merge.
-    pub options: serde_json::Map<String, Value>,
+    /// `bar_view_options`, shared between all cells of the field (Arc instead of a deep
+    /// clone per cell).
+    pub options: std::sync::Arc<serde_json::Map<String, Value>>,
 }
 
 /// A value cell of a pivot row (`rows[i].values[j]`).
@@ -289,8 +355,6 @@ pub struct ValueCell<'a> {
     pub sparkline: Option<Box<SparklineCell<'a>>>,
     pub css: CellCss,
     pub is_total_cell: bool,
-    /// The css object after the colors overlays were merged in (wins over `css`).
-    pub css_map: Option<Box<serde_json::Map<String, Value>>>,
     pub bar: Option<Box<BarCell>>,
 }
 
@@ -307,10 +371,7 @@ impl Serialize for ValueCell<'_> {
         }
         map.serialize_entry("colorKey", &self.color_key)?;
         map.serialize_entry("isTotalCell", &self.is_total_cell)?;
-        match &self.css_map {
-            Some(css) => map.serialize_entry("css", css)?,
-            None => map.serialize_entry("css", &self.css)?,
-        }
+        map.serialize_entry("css", &self.css)?;
         match &self.sparkline {
             Some(_) => map.serialize_entry("type", "sparkline")?,
             None => {
@@ -327,7 +388,7 @@ impl Serialize for ValueCell<'_> {
                 map.serialize_entry("barColor", color)?;
             }
             map.serialize_entry("showBar", &bar.show_bar)?;
-            for (key, value) in &bar.options {
+            for (key, value) in bar.options.iter() {
                 // The sparkline overlay is applied after the bars metadata and its options
                 // overwrite same-named bar options (e.g. `view`).
                 if let Some(sparkline) = &self.sparkline {
@@ -361,9 +422,7 @@ pub enum RowCell<'a> {
     EmptyTotals,
     /// A hole the `colorsConfig.nullMode: "as-0"` pass painted:
     /// `{"value": "", "css": {...}}` (the totals style, when any, is part of `css`).
-    EmptyColored {
-        css: Box<serde_json::Map<String, Value>>,
-    },
+    EmptyColored { css: CellCss },
     Header(HeaderCell<'a>),
     Value(ValueCell<'a>),
 }
@@ -630,11 +689,23 @@ mod tests {
     }
 
     #[test]
-    fn css_is_empty_or_the_sort_cursor() {
+    fn css_serializes_base_and_colored_overlays() {
         assert_eq!(serde_json::to_string(&CellCss::Empty).unwrap(), "{}");
         assert_eq!(
             serde_json::to_string(&CellCss::Cursor).unwrap(),
             r#"{"cursor":"pointer"}"#
+        );
+        let mut totals = CellCss::Totals;
+        totals.paint_gradient("rgb(1, 2, 3)".into(), serde_json::json!(0.5));
+        assert_eq!(
+            serde_json::to_string(&totals).unwrap(),
+            r##"{"background-color":"var(--g-color-base-generic)","font-weight":500,"backgroundColor":"rgb(1, 2, 3)","color":"#FFF","value":0.5}"##
+        );
+        let mut field = CellCss::Empty;
+        field.paint_field_background("rgb(4, 5, 6)".into());
+        assert_eq!(
+            serde_json::to_string(&field).unwrap(),
+            r##"{"color":"#FFF","backgroundColor":"rgb(4, 5, 6)"}"##
         );
     }
 }
