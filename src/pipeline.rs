@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::engine_main::AppState;
+use crate::typed_data::TableRow;
 
 /// `DL_RUST_DISABLE` gates every Rust builder. It is deployment-static, but the
 /// dispatch used to read the environment (and build a `String`) up to four times per
@@ -1960,11 +1961,7 @@ async fn table_unfold_sparkline_series(
     let mut raw: std::collections::HashMap<String, Vec<(String, Value)>> =
         std::collections::HashMap::new();
     for row in rows {
-        let data = row
-            .get("data")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let data = row.data.as_slice();
         if data.len() < dim_count + 2 {
             continue;
         }
@@ -2485,11 +2482,8 @@ fn table_apply_formatter(
     cell.insert("formatter".to_string(), Value::Object(formatter));
 }
 
-fn table_legend_ids(row: &Value) -> Vec<i64> {
-    row.get("legend")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default()
+fn table_legend_ids(row: &TableRow) -> Vec<i64> {
+    row.legend.clone()
 }
 
 fn table_field_by_legend(fields: &[Value], legend_id: i64) -> Option<&Value> {
@@ -3235,7 +3229,7 @@ fn table_request(
 fn table_build_data(
     shared: &Value,
     fields: &[Value],
-    mut rows: Vec<Value>,
+    mut rows: Vec<TableRow>,
     columns: &[&Value],
     drill: Option<&TableDrill>,
     params: &Value,
@@ -3285,14 +3279,10 @@ fn table_build_data(
             }
         }
         if is_totals || (legend.len() == 1 && is_placeholder) {
-            let row = rows.pop().unwrap_or(Value::Null);
+            let row = rows.pop().unwrap_or_default();
             if is_totals {
                 let mut totals = std::collections::HashMap::new();
-                let data = row
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                let data = &row.data;
                 for (position, legend_id) in legend.iter().enumerate() {
                     if let Some(field) = table_field_by_legend(fields, *legend_id) {
                         if let Some(id) = field.get("id").and_then(Value::as_str) {
@@ -3341,10 +3331,9 @@ fn table_build_data(
     } else if let Some((guid, desc)) = sparkline_sort {
         if let Some(index) = index_for(&guid) {
             rows.sort_by(|left, right| {
-                let value = |row: &Value| {
-                    row.get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|data| data.get(index))
+                let value = |row: &TableRow| {
+                    row.data
+                        .get(index)
                         .and_then(table_parse_number)
                         .unwrap_or(f64::NAN)
                 };
@@ -3410,12 +3399,7 @@ fn table_build_data(
         };
         let mut values: Vec<Value> = rows
             .iter()
-            .filter_map(|row| {
-                row.get("data")
-                    .and_then(Value::as_array)
-                    .and_then(|data| data.get(index))
-                    .cloned()
-            })
+            .filter_map(|row| row.data.get(index).cloned())
             .collect();
         if item
             .pointer("/barsSettings/showBarsInTotals")
@@ -3467,12 +3451,7 @@ fn table_build_data(
             };
             let values: Vec<Option<f64>> = rows
                 .iter()
-                .map(|row| {
-                    row.get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|data| data.get(index))
-                        .and_then(table_parse_number)
-                })
+                .map(|row| row.data.get(index).and_then(table_parse_number))
                 .collect();
             background_colors.insert(
                 guid.to_string(),
@@ -3494,12 +3473,7 @@ fn table_build_data(
             let colors: Vec<Option<String>> = rows
                 .iter()
                 .map(|row| {
-                    let value = row
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|data| data.get(color_index))
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let value = row.data.get(color_index).cloned().unwrap_or(Value::Null);
                     if value.is_null() {
                         None
                     } else {
@@ -3673,11 +3647,7 @@ fn table_build_data(
     // rows (`prepareFlatTable`)
     let mut out_rows: Vec<Value> = Vec::new();
     for (row_index, row) in rows.iter().enumerate() {
-        let data = row
-            .get("data")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let data = row.data.as_slice();
         let mut cells: Vec<Value> = Vec::with_capacity(columns.len());
         for (column_index, item) in columns.iter().enumerate() {
             let Some(guid) = item.get("guid").and_then(Value::as_str) else {
@@ -3990,9 +3960,10 @@ fn table_build_data(
 // Typed/streaming table data
 // ---------------------------------------------------------------------------
 //
-// The typed path stores only column descriptors + the borrowed head. Rows and cells are
-// serialized lazily from the data-api `Value` body: no `Vec<TypedCell>` tree exists.
-// The legacy `Value` builder remains the fallback for totals/footer shapes.
+// The typed path stores only column descriptors + the borrowed head and typed rows
+// (cells stay `Value`, the legend stays `i64`). Rows and cells are serialized lazily from
+// the data-api body: no per-cell `Value` tree exists. The legacy `Value` builder remains
+// the fallback for sparkline columns and for `TABLE_TYPED=0`.
 
 #[derive(Clone)]
 struct StreamColumn<'a> {
@@ -4008,7 +3979,7 @@ struct StreamColumn<'a> {
 
 pub struct StreamTableData<'a> {
     head: Vec<Value>,
-    rows: &'a [Value],
+    rows: &'a [TableRow],
     columns: Vec<StreamColumn<'a>>,
     drill_index: Option<usize>,
     tree_state: Vec<String>,
@@ -4023,21 +3994,24 @@ impl StreamTableData<'_> {
 
 
 
-fn write_metric_number(out: &mut Vec<u8>, value: f64) {
+fn write_metric_number(out: &mut Vec<u8>, value: f64) -> serde_json::Result<()> {
     if !value.is_finite() {
         out.extend_from_slice(b"null");
-    } else if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
-        if serde_json::to_writer(&mut *out, &(value as i64)).is_err() {
-            out.extend_from_slice(b"0");
-        }
-    } else if serde_json::to_writer(&mut *out, &value).is_err() {
-        out.extend_from_slice(b"null");
+        return Ok(());
     }
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        return serde_json::to_writer(&mut *out, &(value as i64));
+    }
+    serde_json::to_writer(&mut *out, &value)
 }
 
 /// Direct `barColor`/`value`/`formattedValue` writer for a bar-enabled measure cell.
 /// Avoids building the (Value, String, Value, bool) tuple from `table_bar_cell`.
-fn write_bar_fields(out: &mut Vec<u8>, item: &Value, row_value: &Value) {
+fn write_bar_fields(
+    out: &mut Vec<u8>,
+    item: &Value,
+    row_value: &Value,
+) -> serde_json::Result<()> {
     let bars = item.get("barsSettings").cloned().unwrap_or_else(|| json!({}));
     let color_settings = bars
         .pointer("/colorSettings/settings")
@@ -4063,7 +4037,7 @@ fn write_bar_fields(out: &mut Vec<u8>, item: &Value, row_value: &Value) {
     let format_options = table_format_options(item);
     out.extend_from_slice(br#","value":"#);
     match table_parse_number(row_value) {
-        Some(number) => write_metric_number(out, number),
+        Some(number) => write_metric_number(out, number)?,
         None => out.extend_from_slice(b"0"),
     }
     out.extend_from_slice(br#","formattedValue":"#);
@@ -4071,21 +4045,17 @@ fn write_bar_fields(out: &mut Vec<u8>, item: &Value, row_value: &Value) {
         Some(number) => table_format_number(number, &format_options),
         None => table_string(row_value),
     };
-    write_json_string(out, &formatted);
+    write_json_string(out, &formatted)?;
     out.extend_from_slice(br#","barColor":"#);
-    write_json_value(out, &bar_color);
+    write_json_value(out, &bar_color)
 }
 
-fn write_json_value(out: &mut Vec<u8>, value: &Value) {
-    if serde_json::to_writer(&mut *out, value).is_err() {
-        out.extend_from_slice(b"null");
-    }
+fn write_json_value(out: &mut Vec<u8>, value: &Value) -> serde_json::Result<()> {
+    serde_json::to_writer(&mut *out, value)
 }
 
-fn write_json_string(out: &mut Vec<u8>, value: &str) {
-    if serde_json::to_writer(&mut *out, value).is_err() {
-        out.extend_from_slice(b"\"\"");
-    }
+fn write_json_string(out: &mut Vec<u8>, value: &str) -> serde_json::Result<()> {
+    serde_json::to_writer(&mut *out, value)
 }
 
 impl StreamTableData<'_> {
@@ -4094,27 +4064,24 @@ impl StreamTableData<'_> {
     ///
     /// The caller appends this raw JSON value to the response envelope directly (it must be
     /// followed by more bytes or the closing brace), so the table data is never materialized
-    /// in a separate `Vec<u8>` / `RawValue` first.
-    fn write_raw_json(self, out: &mut Vec<u8>) {
+    /// in a separate `Vec<u8>` / `RawValue` first. Serialization errors are returned to the
+    /// caller instead of being swallowed into a malformed partial value.
+    fn write_raw_json(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
         out.extend_from_slice(br#"{"head":"#);
-        write_json_value(out, &Value::Array(self.head));
+        serde_json::to_writer(&mut *out, &self.head)?;
         out.extend_from_slice(br#","rows":["#);
         for (row_index, row) in self.rows.iter().enumerate() {
             if row_index > 0 {
                 out.push(b',');
             }
             out.extend_from_slice(br#"{"cells":["#);
-            let data = row
-                .get("data")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let data = row.data.as_slice();
             for (column_index, column) in self.columns.iter().enumerate() {
                 if column_index > 0 {
                     out.push(b',');
                 }
                 out.extend_from_slice(br#"{"fieldId":"#);
-                write_json_string(out, column.guid);
+                write_json_string(out, column.guid)?;
                 let raw = column
                     .index
                     .and_then(|index| data.get(index))
@@ -4122,22 +4089,22 @@ impl StreamTableData<'_> {
                 if raw.is_null() {
                     out.extend_from_slice(br#","value":null"#);
                 } else if raw.is_array() {
-                    let text = serde_json::to_string(raw).unwrap_or_default();
+                    let text = serde_json::to_string(raw)?;
                     out.extend_from_slice(br#","value":"#);
-                    write_json_string(out, &text);
+                    write_json_string(out, &text)?;
                 } else if column.markup {
                     out.extend_from_slice(br#","type":"markup","value":"#);
-                    write_json_value(out, raw);
+                    write_json_value(out, raw)?;
                 } else if column.tree {
                     let text = table_string(raw);
                     out.extend_from_slice(br#","value":"#);
-                    write_json_string(out, &text);
+                    write_json_string(out, &text)?;
                     if let Ok(parsed) = serde_json::from_str::<Vec<Value>>(&text) {
                         if let Some(last) = parsed.last() {
                             out.extend_from_slice(br#","treeNode":"#);
-                            write_json_string(out, &text);
+                            write_json_string(out, &text)?;
                             out.extend_from_slice(br#","treeOffset":"#);
-                            write_json_value(out, &json!(parsed.len()));
+                            write_json_value(out, &json!(parsed.len()))?;
                             out.extend_from_slice(br#","treeNodeState":"#);
                             write_json_string(
                                 out,
@@ -4146,33 +4113,36 @@ impl StreamTableData<'_> {
                                 } else {
                                     "closed"
                                 },
-                            );
+                            )?;
                             out.extend_from_slice(br#","value":"#);
-                            write_json_value(out, last);
+                            write_json_value(out, last)?;
                         }
                     }
                 } else if table_is_number_type(&column.data_type) {
                     out.extend_from_slice(br#","type":"number""#);
                     if column.bars {
-                        write_bar_fields(out, column.item, raw);
+                        write_bar_fields(out, column.item, raw)?;
                     } else if let Some(number) = table_parse_number(raw) {
                         out.extend_from_slice(br#","value":"#);
-                        write_metric_number(out, number);
+                        write_metric_number(out, number)?;
                     } else {
                         out.extend_from_slice(br#","value":"#);
-                        write_json_value(out, raw);
+                        write_json_value(out, raw)?;
                     }
                 } else {
                     out.extend_from_slice(br#","value":"#);
-                    write_json_value(out, raw);
+                    write_json_value(out, raw)?;
                 }
+                // Legacy skips the drill value for markup cells; the typed writer must too.
                 if let Some(index) = self.drill_index {
-                    let value = data.get(index).unwrap_or(&Value::Null);
-                    if value.is_null() {
-                        out.extend_from_slice(br#","drillDownFilterValue":"__ISNULL_""#);
-                    } else if !value.is_object() {
-                        out.extend_from_slice(br#","drillDownFilterValue":"#);
-                        write_json_string(out, &table_string(value));
+                    if !column.markup {
+                        let value = data.get(index).unwrap_or(&Value::Null);
+                        if value.is_null() {
+                            out.extend_from_slice(br#","drillDownFilterValue":"__ISNULL_""#);
+                        } else if !value.is_object() {
+                            out.extend_from_slice(br#","drillDownFilterValue":"#);
+                            write_json_string(out, &table_string(value))?;
+                        }
                     }
                 }
                 if let Some((continuous, colors)) = &column.background {
@@ -4182,7 +4152,7 @@ impl StreamTableData<'_> {
                             write_json_value(
                                 out,
                                 &json!({"backgroundColor": color, "color": "#FFF"}),
-                            );
+                            )?;
                         }
                         None if *continuous => {
                             out.extend_from_slice(br#","css":{}"#);
@@ -4197,9 +4167,10 @@ impl StreamTableData<'_> {
         out.extend_from_slice(b"]");
         if !self.footer.is_empty() {
             out.extend_from_slice(br#","footer":"#);
-            write_json_value(out, &Value::Array(self.footer));
+            serde_json::to_writer(&mut *out, &self.footer)?;
         }
         out.push(b'}');
+        Ok(())
     }
 }
 
@@ -4212,15 +4183,22 @@ pub enum TableData<'a> {
 fn table_typed_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // Direct token writer/footer path: contract-complete, and it now writes `data`
-        // straight into the response envelope (no `RawValue` copy). The quiet-host A/B
-        // before that change was neutral (v202 vs v169 within noise); keep it available
-        // with TABLE_TYPED=1 and the legacy Value builder as the safe default until a
-        // fresh end-to-end measurement.
+        // The borrowed/streaming table builder is the default: it writes `data` straight
+        // into the response envelope (no row `Value` tree, no `RawValue` copy) and the
+        // legacy builder is kept as the fallback for sparkline columns and as an escape
+        // hatch (`TABLE_TYPED=0` / `false` / `off`).
         std::env::var("TABLE_TYPED")
-            .map(|value| value == "1" || value == "true")
-            .unwrap_or(false)
+            .map(|value| !matches!(value.trim(), "0" | "false" | "off"))
+            .unwrap_or(true)
     })
+}
+
+/// Sparkline columns still use the legacy builder: their cell shape comes from a separate
+/// granularity query (`sparkline_series`) and from `sparklineSettings.sortGuid` reordering.
+fn table_has_sparkline_columns(columns: &[&Value]) -> bool {
+    columns
+        .iter()
+        .any(|item| item.get("sparklineSettings").is_some())
 }
 
 /// Build the shared `head` member. Used by both the legacy and streaming builders so the
@@ -4375,7 +4353,7 @@ fn table_build_typed_footer(
 fn table_build_typed<'a>(
     shared: &Value,
     fields: &[Value],
-    rows: &'a [Value],
+    rows: &'a [TableRow],
     columns: &'a [&'a Value],
     params: &Value,
     lang: &str,
@@ -4434,7 +4412,7 @@ fn table_build_typed<'a>(
     // Totals/placeholder rows are not streamed as normal data. The footer is built
     // exactly like the legacy builder, but only once.
     let mut totals_by_id: Option<std::collections::HashMap<String, Value>> = None;
-    let mut data_rows: &'a [Value] = rows;
+    let mut data_rows: &'a [TableRow] = rows;
     if let Some(last) = rows.last() {
         let legend = table_legend_ids(last);
         let mut is_totals = false;
@@ -4454,7 +4432,7 @@ fn table_build_typed<'a>(
         if is_totals {
             let row = last;
             let mut totals = std::collections::HashMap::new();
-            let data = row.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+            let data = &row.data;
             for (position, legend_id) in legend.iter().enumerate() {
                 if let Some(field) = table_field_by_legend(fields, *legend_id) {
                     if let Some(id) = field.get("id").and_then(Value::as_str) {
@@ -4508,12 +4486,7 @@ fn table_build_typed<'a>(
             };
             let values: Vec<Option<f64>> = data_rows
                 .iter()
-                .map(|row| {
-                    row.get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|data| data.get(index))
-                        .and_then(table_parse_number)
-                })
+                .map(|row| row.data.get(index).and_then(table_parse_number))
                 .collect();
             background_colors.insert(
                 guid.to_string(),
@@ -4531,12 +4504,7 @@ fn table_build_typed<'a>(
             let colors: Vec<Option<String>> = data_rows
                 .iter()
                 .map(|row| {
-                    let value = row
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .and_then(|data| data.get(color_index))
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let value = row.data.get(color_index).cloned().unwrap_or(Value::Null);
                     if value.is_null() {
                         None
                     } else {
@@ -4562,15 +4530,21 @@ fn table_build_typed<'a>(
         let Some(index) = index_for(guid) else {
             continue;
         };
-        let values: Vec<Value> = data_rows
+        let mut values: Vec<Value> = data_rows
             .iter()
-            .filter_map(|row| {
-                row.get("data")
-                    .and_then(Value::as_array)
-                    .and_then(|data| data.get(index))
-                    .cloned()
-            })
+            .filter_map(|row| row.data.get(index).cloned())
             .collect();
+        // The bar scale includes the totals value when the column asks for it (legacy
+        // `table_build_data` does the same before `table_bars_view_options`).
+        if item
+            .pointer("/barsSettings/showBarsInTotals")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(total) = totals_by_id.as_ref().and_then(|totals| totals.get(guid)) {
+                values.push(total.clone());
+            }
+        }
         column_values.insert(guid.to_string(), values);
     }
     let pinned_columns = shared
@@ -4678,14 +4652,16 @@ fn table_config(
 }
 
 /// Move the flat-table `Value` body apart (fields / first-chunk rows / data_export) instead
-/// of deep-cloning it; the rest of the parsed body is dropped.
-fn take_table_value_parts(mut body: Value) -> (Vec<Value>, Vec<Value>, Value) {
+/// of deep-cloning it; the rest of the parsed body is dropped. Rows take the typed
+/// [`TableRow`] shape once (cells moved, legend parsed to `i64`) so the builder has one row
+/// representation for the HTTP/mock and in-process data-api paths.
+fn take_table_value_parts(mut body: Value) -> (Vec<Value>, Vec<TableRow>, Value) {
     let fields = match body.get_mut("fields").map(std::mem::take) {
         Some(Value::Array(items)) => items,
         _ => Vec::new(),
     };
     let rows = match body.pointer_mut("/result_data/0/rows").map(std::mem::take) {
-        Some(Value::Array(items)) => items,
+        Some(Value::Array(items)) => items.into_iter().map(TableRow::from_value).collect(),
         _ => Vec::new(),
     };
     let data_export = match body.get_mut("data_export").map(std::mem::take) {
@@ -5113,9 +5089,9 @@ async fn run_table_shared(
     }
     let sparkline_series = (!sparkline_series.is_empty()).then_some(sparkline_series);
     let build_started = std::time::Instant::now();
-    // Typed/borrowed table fast path. The legacy builder remains the fallback for
-    // drill/background/tree/totals shapes and for TABLE_TYPED=0.
-    let typed = if table_typed_enabled() {
+    // Typed/borrowed table fast path. Sparkline columns and `TABLE_TYPED=0` keep the
+    // legacy Value builder.
+    let typed = if table_typed_enabled() && !table_has_sparkline_columns(&columns) {
         table_build_typed(&expanded, &fields, &rows, &columns, params, lang, drill.as_ref())
     } else {
         None
@@ -5210,12 +5186,16 @@ async fn run_table_shared(
     envelope.member_serialize("timings", &timings).map_err(io_error)?;
     match data {
         TableData::Legacy(value) => envelope.member_value("data", &value).map_err(io_error)?,
-        TableData::Typed(typed) => envelope
-            .member_raw_json("data", |out| {
-                typed.write_raw_json(out);
-                Ok(())
-            })
-            .map_err(io_error)?,
+        TableData::Typed(typed) => {
+            if let Err(error) = envelope.member_raw_json("data", |out| {
+                typed.write_raw_json(out).map_err(std::io::Error::other)
+            }) {
+                tracing::warn!(%error, "table data: raw JSON writer failed; using empty fallback");
+                envelope
+                    .member_raw("data", r#"{"head":[],"rows":[]}"#)
+                    .map_err(io_error)?;
+            }
+        }
     }
     envelope.member_json_literal("config", &config).map_err(io_error)?;
     envelope.member_json_literal("highchartsConfig", "{}").map_err(io_error)?;
@@ -9052,6 +9032,112 @@ mod table_typed_parts_tests {
         .expect("result response")
     }
 
+    /// The typed direct writer and the legacy `Value` builder must produce the same `data`
+    /// member (compared as JSON values; the key order/format is part of the contract).
+    fn assert_table_parity(
+        shared: &Value,
+        fields: &[Value],
+        rows: &[Value],
+        params: &Value,
+        drill: Option<&TableDrill>,
+    ) {
+        let columns = table_columns(shared);
+        assert!(!columns.is_empty(), "test table needs columns");
+        let typed_rows: Vec<TableRow> = rows
+            .iter()
+            .cloned()
+            .map(TableRow::from_value)
+            .collect();
+        let typed = table_build_typed(shared, fields, &typed_rows, &columns, params, "en", drill)
+            .expect("typed table");
+        let mut raw = Vec::new();
+        typed.write_raw_json(&mut raw).expect("typed table json");
+        drop(typed);
+        let legacy =
+            table_build_data(shared, fields, typed_rows, &columns, drill, params, "en", None);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).expect("typed json"),
+            legacy,
+            "typed writer and legacy builder must agree"
+        );
+    }
+
+    #[test]
+    fn typed_table_matches_legacy_for_drill_markup_tree_and_background() {
+        let fields = vec![
+            json!({"legend_item_id": 0, "id": "dim-1", "title": "Name", "data_type": "string", "role_spec": {"role": "row"}}),
+            json!({"legend_item_id": 1, "id": "tree-1", "title": "Tree", "data_type": "tree_str"}),
+            json!({"legend_item_id": 2, "id": "f_sales", "title": "Sales", "data_type": "integer", "role_spec": {"role": "measure"}}),
+            json!({"legend_item_id": 3, "id": "m-1", "title": "Markup", "data_type": "markup"}),
+        ];
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": [
+                    {"guid": "dim-1", "title": "Name", "data_type": "string"},
+                    {"guid": "tree-1", "title": "Tree", "data_type": "tree_str"},
+                    {"guid": "f_sales", "title": "Sales", "data_type": "integer",
+                     "backgroundSettings": {
+                         "enabled": true,
+                         "colorFieldGuid": "f_sales",
+                         "settings": {
+                             "isContinuous": true,
+                             "gradientState": {
+                                 "gradientPalette": "blue-gray-red",
+                                 "gradientMode": "3-point"
+                             }
+                         }
+                     }},
+                    {"guid": "m-1", "title": "Markup", "data_type": "markup"}
+                ]}]
+            },
+            "extraSettings": {}
+        });
+        let rows = vec![
+            json!({"data": ["alpha", "[1,2]", "5", {"type": "text", "value": "<b>a</b>"}], "legend": [0, 1, 2, 3]}),
+            json!({"data": ["beta", "[1,3]", "9", {"type": "text", "value": "<i>b</i>"}], "legend": [0, 1, 2, 3]}),
+        ];
+        let drill = TableDrill {
+            breadcrumbs: vec!["Name".to_string()],
+            guids: vec!["dim-1".to_string()],
+            data_types: vec!["string".to_string()],
+            level: 0,
+        };
+        let params = json!({"treeState": ["[1,2]"]});
+        assert_table_parity(&shared, &fields, &rows, &params, Some(&drill));
+    }
+
+    #[test]
+    fn typed_table_matches_legacy_for_totals_and_bar_scale() {
+        let fields = vec![
+            json!({"legend_item_id": 0, "id": "dim-1", "title": "Name", "data_type": "string", "role_spec": {"role": "row"}}),
+            json!({"legend_item_id": 1, "id": "f_sales", "title": "Sales", "data_type": "integer", "role_spec": {"role": "measure"}}),
+            json!({"legend_item_id": 2, "id": "f_total", "title": "Total", "data_type": "integer", "role_spec": {"role": "total"}}),
+        ];
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": [
+                    {"guid": "dim-1", "title": "Name", "data_type": "string"},
+                    {"guid": "f_sales", "title": "Sales", "data_type": "integer",
+                     "barsSettings": {
+                         "enabled": true,
+                         "showBarsInTotals": true,
+                         "scale": {"mode": "auto"}
+                     }}
+                ]}]
+            },
+            "extraSettings": {}
+        });
+        let rows = vec![
+            json!({"data": ["A", "5"], "legend": [0, 1]}),
+            json!({"data": ["B", "8"], "legend": [0, 1]}),
+            json!({"data": ["Total", "15", "15"], "legend": [0, 1, 2]}),
+        ];
+        let params = json!({});
+        assert_table_parity(&shared, &fields, &rows, &params, None);
+    }
+
     #[test]
     fn fields_body_size_matches_the_serialized_wrapper() {
         let fields = serde_json::json!([
@@ -9097,6 +9183,18 @@ mod table_typed_parts_tests {
     }
 
     #[test]
+    fn sparkline_columns_keep_the_legacy_table_builder() {
+        let plain = json!({"guid": "g", "data_type": "string"});
+        let sparkline = json!({
+            "guid": "s",
+            "data_type": "array_int",
+            "sparklineSettings": {"enabled": true, "dateGuid": "d"}
+        });
+        assert!(!table_has_sparkline_columns(&[&plain]));
+        assert!(table_has_sparkline_columns(&[&plain, &sparkline]));
+    }
+
+    #[test]
     fn typed_table_raw_writer_matches_the_legacy_value_builder() {
         let fields = vec![
             json!({"legend_item_id": 0, "id": "dim-1", "title": "FirstOrder_Month", "data_type": "string"}),
@@ -9115,16 +9213,19 @@ mod table_typed_parts_tests {
             "extraSettings": {}
         });
         let columns = table_columns(&shared);
-        let rows = vec![
+        let rows: Vec<TableRow> = vec![
             json!({"data": ["2019-05-01", "7", "0.5"], "legend": [0, 1, 2]}),
             json!({"data": ["2019-06-01", "9", null], "legend": [0, 1, 2]}),
-        ];
+        ]
+        .into_iter()
+        .map(TableRow::from_value)
+        .collect();
         let params = json!({});
         let typed = table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
             .expect("typed table");
         assert_eq!(typed.rows_len(), 2);
         let mut raw = Vec::new();
-        typed.write_raw_json(&mut raw);
+        typed.write_raw_json(&mut raw).expect("typed table json");
         let legacy = table_build_data(
             &shared, &fields, rows, &columns, None, &params, "en", None,
         );
@@ -9184,7 +9285,7 @@ mod table_typed_parts_tests {
         });
         let columns = table_columns(&shared);
         let legend: Vec<i64> = (0..COLS as i64).collect();
-        let rows: Vec<Value> = (0..ROWS)
+        let rows: Vec<TableRow> = (0..ROWS)
             .map(|row| {
                 let data: Vec<Value> = (0..COLS)
                     .map(|column| {
@@ -9197,7 +9298,7 @@ mod table_typed_parts_tests {
                         }
                     })
                     .collect();
-                json!({"data": data, "legend": legend})
+                TableRow { data, legend: legend.clone() }
             })
             .collect();
         let params = json!({});
@@ -9210,7 +9311,7 @@ mod table_typed_parts_tests {
         {
             let typed = build();
             let mut data = Vec::with_capacity(16 * 1024);
-            typed.write_raw_json(&mut data);
+            typed.write_raw_json(&mut data).expect("typed table json");
             let raw = serde_json::value::RawValue::from_string(
                 String::from_utf8(data).expect("utf8 table json"),
             )
@@ -9220,7 +9321,7 @@ mod table_typed_parts_tests {
         let mut new_bytes = Vec::new();
         {
             let typed = build();
-            typed.write_raw_json(&mut new_bytes);
+            typed.write_raw_json(&mut new_bytes).expect("typed table json");
         }
         assert_eq!(old_bytes, new_bytes, "old and new table data must be identical");
 
@@ -9230,7 +9331,7 @@ mod table_typed_parts_tests {
             let typed = build();
             let started = Instant::now();
             let mut data = Vec::with_capacity(16 * 1024);
-            typed.write_raw_json(&mut data);
+            typed.write_raw_json(&mut data).expect("typed table json");
             let raw = serde_json::value::RawValue::from_string(
                 String::from_utf8(data).expect("utf8 table json"),
             )
@@ -9243,7 +9344,7 @@ mod table_typed_parts_tests {
             let typed = build();
             let started = Instant::now();
             let mut envelope = Vec::with_capacity(16 * 1024);
-            typed.write_raw_json(&mut envelope);
+            typed.write_raw_json(&mut envelope).expect("typed table json");
             new_time += started.elapsed();
             black_box(&envelope);
         }
@@ -9256,6 +9357,141 @@ mod table_typed_parts_tests {
             old_ms / new_ms,
             old_ms - new_ms,
         );
+    }
+
+    /// Manual A/B of the actual flat-table builder stage: legacy `table_build_data` + config
+    /// + `Value` serialization versus `table_build_typed` + config + direct raw JSON writer.
+    /// The row clone the legacy builder needs is taken before the timer (production hands it
+    /// an owned `rows` batch). Run with:
+    /// `cargo test --release measure_table_legacy_vs_typed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_table_legacy_vs_typed() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        for &(row_count, column_count, iterations) in
+            &[(10usize, 5usize, 100usize), (200, 24, 20)]
+        {
+            let fields: Vec<Value> = (0..column_count)
+                .map(|index| {
+                    let data_type = if index == 0 {
+                        "string"
+                    } else if index % 3 == 0 {
+                        "float"
+                    } else {
+                        "integer"
+                    };
+                    json!({
+                        "legend_item_id": index,
+                        "id": format!("f{index}"),
+                        "title": format!("Column {index}"),
+                        "data_type": data_type,
+                    })
+                })
+                .collect();
+            let column_items: Vec<Value> = fields
+                .iter()
+                .map(|field| {
+                    json!({
+                        "guid": field["id"],
+                        "title": field["title"],
+                        "data_type": field["data_type"],
+                    })
+                })
+                .collect();
+            let shared = json!({
+                "visualization": {
+                    "id": "flatTable",
+                    "placeholders": [{"items": column_items}],
+                },
+                "extraSettings": {},
+            });
+            let columns = table_columns(&shared);
+            let legend: Vec<i64> = (0..column_count as i64).collect();
+            let rows: Vec<TableRow> = (0..row_count)
+                .map(|row| {
+                    let data: Vec<Value> = (0..column_count)
+                        .map(|column| {
+                            if column == 0 {
+                                json!(format!("row-{row}"))
+                            } else if column % 3 == 0 {
+                                json!(0.25 + (row * column_count + column) as f64 * 0.5)
+                            } else {
+                                json!((row * column_count + column) as i64)
+                            }
+                        })
+                        .collect();
+                    TableRow { data, legend: legend.clone() }
+                })
+                .collect();
+            let params = json!({});
+
+            // One-time value parity check for the benchmark fixture.
+            let legacy_value = table_build_data(
+                &shared,
+                &fields,
+                rows.clone(),
+                &columns,
+                None,
+                &params,
+                "en",
+                None,
+            );
+            let mut typed_value = Vec::new();
+            table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
+                .expect("typed table")
+                .write_raw_json(&mut typed_value)
+                .expect("typed table json");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&typed_value).expect("typed json"),
+                legacy_value
+            );
+
+            let mut legacy_time = Duration::ZERO;
+            let mut typed_time = Duration::ZERO;
+            for _ in 0..iterations {
+                let owned_rows = rows.clone();
+                let started = Instant::now();
+                let legacy = table_build_data(
+                    &shared,
+                    &fields,
+                    owned_rows,
+                    &columns,
+                    None,
+                    &params,
+                    "en",
+                    None,
+                );
+                let rows_length = legacy
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let config = table_config(&shared, &params, None, rows_length);
+                let bytes = serde_json::to_vec(&legacy).expect("legacy json");
+                legacy_time += started.elapsed();
+                black_box((bytes, config));
+
+                let started = Instant::now();
+                let typed = table_build_typed(
+                    &shared, &fields, &rows, &columns, &params, "en", None,
+                )
+                .expect("typed table");
+                let rows_length = typed.rows_len();
+                let mut bytes = Vec::new();
+                typed.write_raw_json(&mut bytes).expect("typed table json");
+                let config = table_config(&shared, &params, None, rows_length);
+                typed_time += started.elapsed();
+                black_box((bytes, config));
+            }
+            let legacy_ms = legacy_time.as_secs_f64() * 1000.0 / iterations as f64;
+            let typed_ms = typed_time.as_secs_f64() * 1000.0 / iterations as f64;
+            println!(
+                "table {row_count}x{column_count}: legacy builder+config+json {legacy_ms:.3} ms, \
+                 typed builder+config+raw {typed_ms:.3} ms ({:.2}x faster)",
+                legacy_ms / typed_ms
+            );
+        }
     }
 
     #[test]
