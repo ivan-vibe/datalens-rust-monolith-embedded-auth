@@ -44,8 +44,21 @@ response / graphs / request.body / d3_area / gravity_bar; `finish` приним�
 Typed-таблица включена по умолчанию (`TABLE_TYPED=0` — opt-out).
 `StreamTableData::write_raw_json` пишет data прямо в буфер конверта, без
 `RawValue`/`TableEnvelope`; `TableRow { data, legend }` — без упаковки строк в Value.
-Колонки со sparkline пока идут через legacy. Ручной writer возвращает `Result`;
-ошибка откатывает ключ и даёт прежний пустой fallback.
+Колонки со sparkline идут через typed: `type: "sparkline"` в head, view-опции
+(`limitToColumn`, `showDelta`, слои, `secondaryTitle`, …), форматирование/`dateFormat`,
+значения и `dates` из `sparkline_series`, `maxPoints`, второй слой с выравниванием
+по датам и нулям, сырой array/строковый array fallback, сортировка строк по
+`sortGuid`/`sortDirection` (с приоритетом chart-level `sort`). Строковые
+sparkline-ячейки пишутся прямо в буфер, без per-cell `Value`-объекта.
+Fallback на legacy: `TABLE_TYPED=0`, а также включённая sparkline-колонка с
+неизвестным ключом `sparklineSettings` (typed-путь покрывает allow-list ключей).
+Ручной writer возвращает `Result`; ошибка откатывает ключ и даёт прежний пустой fallback.
+
+Замер (`measure_table_sparkline_legacy_vs_typed`, 200×5, 24 точки, combo +
+secondary + row sort, release, 3 прогона): legacy 1.315–1.601 ms, typed
+0.296–0.387 ms — 4.1–4.5× быстрее (≈1.0–1.2 ms экономии), build+config+serialize.
+Игнорируемый тест; запуск:
+`cargo test --release measure_table_sparkline_legacy_vs_typed -- --ignored --nocapture`.
 
 ## Geo
 

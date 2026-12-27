@@ -1828,6 +1828,45 @@ fn table_sparkline_series(raw: &Value) -> Value {
     }
 }
 
+/// The `sparkline_series` map shared by the flat table and its legacy fallback:
+/// `measure guid -> (dimension guids, "dim1\u{1f}dim2" -> points ordered by granularity)`.
+type TableSparklineSeries =
+    (Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>);
+type TableSparklineSeriesMap = std::collections::HashMap<String, TableSparklineSeries>;
+
+/// Whether the column is rendered as a sparkline view (legacy `column_sparkline` gate).
+fn table_sparkline_column_enabled(item: &Value) -> bool {
+    item.pointer("/sparklineSettings/enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && (item
+            .pointer("/sparklineSettings/dateGuid")
+            .and_then(Value::as_str)
+            .is_some_and(|guid| !guid.is_empty())
+            || item
+                .get("data_type")
+                .and_then(Value::as_str)
+                .is_some_and(|data_type| data_type.starts_with("array_")))
+}
+
+/// The row sort forced by the first sparkline sort setting. The chart's own `sort`
+/// placeholder wins, exactly like the legacy builder.
+fn table_sparkline_sort_spec(shared: &Value, columns: &[&Value]) -> Option<(String, bool)> {
+    if shared
+        .get("sort")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
+        return None;
+    }
+    columns.iter().find_map(|item| {
+        let settings = item.get("sparklineSettings")?;
+        let guid = settings.get("sortGuid").and_then(Value::as_str)?;
+        let desc = settings.get("sortDirection").and_then(Value::as_str) == Some("desc");
+        Some((guid.to_string(), desc))
+    })
+}
+
 /// The granularity a sparkline column is unfolded by: `sparklineSettings.dateGuid`.
 fn table_sparkline_date_guid(columns: &[&Value]) -> Option<String> {
     columns.iter().find_map(|item| {
@@ -2080,6 +2119,71 @@ fn table_sparkline_view_options(item: &Value) -> serde_json::Map<String, Value> 
         }
     }
     options
+}
+
+/// The sparkline fields of a flat-table head cell. Shared by the legacy and typed head
+/// builders so the header contract (view options, formatting, dates, width) cannot drift.
+fn table_apply_sparkline_head(
+    cell: &mut serde_json::Map<String, Value>,
+    item: &Value,
+    fields: &[Value],
+) {
+    cell.insert("type".to_string(), json!("sparkline"));
+    for (key, value) in table_sparkline_view_options(item) {
+        cell.insert(key, value);
+    }
+    // Number formatting (percent, precision, prefix/postfix) belongs to the value,
+    // so the cell view gets it too and the tooltip can render it.
+    cell.insert("formatting".to_string(), table_format_options(item));
+    // The tooltip names the second layer by its column title.
+    let has_secondary_title = item
+        .pointer("/sparklineSettings/secondaryTitle")
+        .and_then(Value::as_str)
+        .is_some();
+    // The cell formats periods with the granularity field's own format pattern.
+    if let Some(date_guid) = item
+        .pointer("/sparklineSettings/dateGuid")
+        .and_then(Value::as_str)
+    {
+        if let Some(pattern) = fields
+            .iter()
+            .find(|field| {
+                field
+                    .get("id")
+                    .or_else(|| field.get("guid"))
+                    .and_then(Value::as_str)
+                    == Some(date_guid)
+            })
+            .and_then(|field| field.get("format"))
+            .and_then(Value::as_str)
+        {
+            cell.insert("dateFormat".to_string(), json!(pattern));
+        }
+    }
+    if !has_secondary_title {
+        if let Some(secondary_guid) = item
+            .pointer("/sparklineSettings/secondaryGuid")
+            .and_then(Value::as_str)
+        {
+            if let Some(title) = fields
+                .iter()
+                .find(|field| {
+                    field
+                        .get("id")
+                        .or_else(|| field.get("guid"))
+                        .and_then(Value::as_str)
+                        == Some(secondary_guid)
+                })
+                .and_then(|field| field.get("title"))
+                .and_then(Value::as_str)
+            {
+                cell.insert("secondaryTitle".to_string(), json!(title));
+            }
+        }
+    }
+    if !cell.contains_key("width") {
+        cell.insert("width".to_string(), json!("170px"));
+    }
 }
 
 /// Sparkline series for the pivot measures: for every pivot measure with
@@ -3312,23 +3416,9 @@ fn table_build_data(
         index_cache.get(guid).copied().flatten()
     };
     // Explicit sorting from the sparkline settings: the "Сортировка" placeholder only
-    // reacts to header clicks, this one always applies.
-    let sparkline_sort = columns.iter().find_map(|item| {
-        let settings = item.get("sparklineSettings")?;
-        let guid = settings.get("sortGuid").and_then(Value::as_str)?;
-        let desc = settings.get("sortDirection").and_then(Value::as_str) == Some("desc");
-        Some((guid.to_string(), desc))
-    });
-    // The chart's own "Сортировка" placeholder wins: the sparkline sort only fills the gap
-    // when the chart is not sorted at all (otherwise the two orders fight each other).
-    let chart_has_sort = shared
-        .get("sort")
-        .and_then(Value::as_array)
-        .map(|items| !items.is_empty())
-        .unwrap_or(false);
-    if chart_has_sort {
-        // keep the order the data-api returned
-    } else if let Some((guid, desc)) = sparkline_sort {
+    // reacts to header clicks, this one always applies. The chart's own "Сортировка"
+    // placeholder wins (otherwise the two orders fight each other).
+    if let Some((guid, desc)) = table_sparkline_sort_spec(shared, columns) {
         if let Some(index) = index_for(&guid) {
             rows.sort_by(|left, right| {
                 let value = |row: &TableRow| {
@@ -3496,19 +3586,7 @@ fn table_build_data(
     // must win over the number/array branches below.
     let column_sparkline: Vec<bool> = columns
         .iter()
-        .map(|item| {
-            item.pointer("/sparklineSettings/enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                && (item
-                    .pointer("/sparklineSettings/dateGuid")
-                    .and_then(Value::as_str)
-                    .is_some_and(|guid| !guid.is_empty())
-                    || item
-                        .get("data_type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|dtype| dtype.starts_with("array_")))
-        })
+        .map(|item| table_sparkline_column_enabled(item))
         .collect();
     // Borrow the colour vectors instead of cloning them per column: a continuous
     // gradient can have one string per row, and the clone was O(rows × columns).
@@ -3542,65 +3620,7 @@ fn table_build_data(
             cell.insert("width".to_string(), json!(width));
         }
         if column_sparkline.get(index).copied().unwrap_or(false) {
-            cell.insert("type".to_string(), json!("sparkline"));
-            for (key, value) in table_sparkline_view_options(item) {
-                cell.insert(key, value);
-            }
-            // Number formatting (percent, precision, prefix/postfix) belongs to the value,
-            // so the cell view gets it too and the tooltip can render it.
-            cell.insert(
-                "formatting".to_string(),
-                table_format_options(item),
-            );
-            // The tooltip names the second layer by its column title.
-            let has_secondary_title = item
-                .pointer("/sparklineSettings/secondaryTitle")
-                .and_then(Value::as_str)
-                .is_some();
-            // The cell formats periods with the granularity field's own format pattern.
-            if let Some(date_guid) = item
-                .pointer("/sparklineSettings/dateGuid")
-                .and_then(Value::as_str)
-            {
-                if let Some(pattern) = fields
-                    .iter()
-                    .find(|field| {
-                        field
-                            .get("id")
-                            .or_else(|| field.get("guid"))
-                            .and_then(Value::as_str)
-                            == Some(date_guid)
-                    })
-                    .and_then(|field| field.get("format"))
-                    .and_then(Value::as_str)
-                {
-                    cell.insert("dateFormat".to_string(), json!(pattern));
-                }
-            }
-            if !has_secondary_title {
-                if let Some(secondary_guid) = item
-                    .pointer("/sparklineSettings/secondaryGuid")
-                    .and_then(Value::as_str)
-                {
-                    if let Some(title) = fields
-                        .iter()
-                        .find(|field| {
-                            field
-                                .get("id")
-                                .or_else(|| field.get("guid"))
-                                .and_then(Value::as_str)
-                                == Some(secondary_guid)
-                        })
-                        .and_then(|field| field.get("title"))
-                        .and_then(Value::as_str)
-                    {
-                        cell.insert("secondaryTitle".to_string(), json!(title));
-                    }
-                }
-            }
-            if !cell.contains_key("width") {
-                cell.insert("width".to_string(), json!("170px"));
-            }
+            table_apply_sparkline_head(&mut cell, item, fields);
         } else if table_is_number_type(data_type) {
             cell.insert("type".to_string(), json!("number"));
             cell.insert("formatter".to_string(), json!({}));
@@ -3963,7 +3983,18 @@ fn table_build_data(
 // The typed path stores only column descriptors + the borrowed head and typed rows
 // (cells stay `Value`, the legend stays `i64`). Rows and cells are serialized lazily from
 // the data-api body: no per-cell `Value` tree exists. The legacy `Value` builder remains
-// the fallback for sparkline columns and for `TABLE_TYPED=0`.
+// the fallback for unknown sparkline options and for `TABLE_TYPED=0`.
+
+#[derive(Clone)]
+struct TableSparklinePlan<'a> {
+    /// Series of this column's measure (the `sparkline_series` map entry).
+    main: Option<&'a TableSparklineSeries>,
+    /// Row indexes of the main series' grouping dimensions.
+    main_dims: Vec<Option<usize>>,
+    /// Optional second layer and its own grouping dimensions.
+    secondary: Option<(&'a TableSparklineSeries, Vec<Option<usize>>)>,
+    max_points: usize,
+}
 
 #[derive(Clone)]
 struct StreamColumn<'a> {
@@ -3975,11 +4006,13 @@ struct StreamColumn<'a> {
     tree: bool,
     markup: bool,
     background: Option<(bool, Vec<Option<String>>)>,
+    sparkline: Option<TableSparklinePlan<'a>>,
 }
 
 pub struct StreamTableData<'a> {
     head: Vec<Value>,
-    rows: &'a [TableRow],
+    /// Data rows in output order (the sparkline `sortGuid` may reorder them).
+    rows: Vec<&'a TableRow>,
     columns: Vec<StreamColumn<'a>>,
     drill_index: Option<usize>,
     tree_state: Vec<String>,
@@ -4058,6 +4091,123 @@ fn write_json_string(out: &mut Vec<u8>, value: &str) -> serde_json::Result<()> {
     serde_json::to_writer(&mut *out, value)
 }
 
+fn table_sparkline_key(dims: &[Option<usize>], data: &[Value]) -> String {
+    let mut key = String::new();
+    for (position, index) in dims.iter().enumerate() {
+        if position > 0 {
+            key.push('\u{1f}');
+        }
+        if let Some(index) = index {
+            if let Some(value) = data.get(*index) {
+                key.push_str(&table_string(value));
+            }
+        }
+    }
+    key
+}
+
+/// Write the `value` and `dates` arrays of a sparkline cell directly from the query points.
+fn write_sparkline_points<'a, I>(out: &mut Vec<u8>, points: I) -> serde_json::Result<()>
+where
+    I: IntoIterator<Item = &'a (String, Value)> + Clone,
+{
+    out.push(b'[');
+    for (index, point) in points.clone().into_iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        write_json_value(out, &point.1)?;
+    }
+    out.extend_from_slice(br#"],"dates":"#);
+    out.push(b'[');
+    for (index, point) in points.into_iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        write_json_string(out, &point.0)?;
+    }
+    out.push(b']');
+    Ok(())
+}
+
+/// A sparkline row cell, written straight from the `sparkline_series` query result (the
+/// same payload the legacy `Value` builder inserts). No cell `Value` object is built.
+fn write_sparkline_cell(
+    out: &mut Vec<u8>,
+    plan: &TableSparklinePlan<'_>,
+    data: &[Value],
+    raw: &Value,
+) -> serde_json::Result<()> {
+    out.extend_from_slice(br#","type":"sparkline","value":"#);
+    let points = plan
+        .main
+        .and_then(|series| series.1.get(&table_sparkline_key(&plan.main_dims, data)));
+    let mut main_dates: Vec<&str> = Vec::new();
+    if let Some(points) = points {
+        if plan.max_points > 0 && points.len() > plan.max_points {
+            let mut selected: Vec<&(String, Value)> = points.iter().collect();
+            selected.sort_by(|left, right| {
+                table_parse_number(&right.1)
+                    .partial_cmp(&table_parse_number(&left.1))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            selected.truncate(plan.max_points);
+            selected.sort_by(|left, right| left.0.cmp(&right.0));
+            write_sparkline_points(out, selected.iter().copied())?;
+            main_dates = selected.iter().map(|(date, _)| date.as_str()).collect();
+        } else {
+            write_sparkline_points(out, points.iter())?;
+            main_dates = points.iter().map(|(date, _)| date.as_str()).collect();
+        }
+    } else {
+        let value = table_sparkline_series(raw);
+        write_json_value(out, &value)?;
+    }
+    if let Some((secondary_series, secondary_dims)) = &plan.secondary {
+        let key = table_sparkline_key(secondary_dims, data);
+        if let Some(second) = secondary_series.1.get(&key) {
+            if main_dates.is_empty() {
+                out.extend_from_slice(br#","secondary":"#);
+                out.push(b'[');
+                for (index, (_, value)) in second.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_json_value(out, value)?;
+                }
+                out.extend_from_slice(br#"],"secondaryDates":"#);
+                out.push(b'[');
+                for (index, (date, _)) in second.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_json_string(out, date)?;
+                }
+                out.push(b']');
+            } else {
+                let by_date: std::collections::HashMap<&str, &Value> = second
+                    .iter()
+                    .map(|(date, value)| (date.as_str(), value))
+                    .collect();
+                out.extend_from_slice(br#","secondary":"#);
+                out.push(b'[');
+                for (index, date) in main_dates.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    match by_date.get(*date) {
+                        Some(value) => write_json_value(out, value)?,
+                        None => out.push(b'0'),
+                    }
+                }
+                out.extend_from_slice(br#"],"secondaryDates":"#);
+                serde_json::to_writer(&mut *out, &main_dates)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl StreamTableData<'_> {
     /// Direct JSON writer: fixed keys go through `extend_from_slice`, values are serialized
     /// straight into the destination buffer. No per-cell `Serialize` map and no Value tree.
@@ -4086,8 +4236,18 @@ impl StreamTableData<'_> {
                     .index
                     .and_then(|index| data.get(index))
                     .unwrap_or(&Value::Null);
+                let sparkline = match column.sparkline.as_ref() {
+                    Some(plan)
+                        if column.data_type.starts_with("array_") || plan.main.is_some() =>
+                    {
+                        Some(plan)
+                    }
+                    _ => None,
+                };
                 if raw.is_null() {
                     out.extend_from_slice(br#","value":null"#);
+                } else if let Some(plan) = sparkline {
+                    write_sparkline_cell(out, plan, data, raw)?;
                 } else if raw.is_array() {
                     let text = serde_json::to_string(raw)?;
                     out.extend_from_slice(br#","value":"#);
@@ -4189,25 +4349,60 @@ fn table_typed_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         // The borrowed/streaming table builder is the default: it writes `data` straight
         // into the response envelope (no row `Value` tree, no `RawValue` copy) and the
-        // legacy builder is kept as the fallback for sparkline columns and as an escape
-        // hatch (`TABLE_TYPED=0` / `false` / `off`).
+        // legacy builder is kept as the fallback for unknown sparkline options and as an
+        // escape hatch (`TABLE_TYPED=0` / `false` / `off`).
         std::env::var("TABLE_TYPED")
             .map(|value| !matches!(value.trim(), "0" | "false" | "off"))
             .unwrap_or(true)
     })
 }
 
-/// Sparkline columns still use the legacy builder: their cell shape comes from a separate
-/// granularity query (`sparkline_series`) and from `sparklineSettings.sortGuid` reordering.
-fn table_has_sparkline_columns(columns: &[&Value]) -> bool {
-    columns
-        .iter()
-        .any(|item| item.get("sparklineSettings").is_some())
+/// `sparklineSettings` keys mirrored by the typed flat-table path. An enabled sparkline
+/// column with any other key keeps the legacy builder as the safe fallback.
+const TABLE_SPARKLINE_TYPED_SETTINGS: &[&str] = &[
+    "enabled",
+    "dateGuid",
+    "kind",
+    "colors",
+    "height",
+    "sortGuid",
+    "sortDirection",
+    "maxPoints",
+    "secondaryGuid",
+    "secondaryDateGuid",
+    "layerOrder",
+    "showTooltips",
+    "wafflePoints",
+    "layer1Kind",
+    "layer1Color",
+    "layer2Kind",
+    "layer2Color",
+    "secondaryTitle",
+    "granularityTitle",
+    "secondaryDateTitle",
+    "totalMode",
+    "limitToColumn",
+    "showDelta",
+];
+
+fn table_sparkline_columns_fallback(columns: &[&Value]) -> bool {
+    columns.iter().any(|item| {
+        table_sparkline_column_enabled(item)
+            && item
+                .get("sparklineSettings")
+                .and_then(Value::as_object)
+                .is_some_and(|settings| {
+                    settings
+                        .keys()
+                        .any(|key| !TABLE_SPARKLINE_TYPED_SETTINGS.contains(&key.as_str()))
+                })
+    })
 }
 
 /// Build the shared `head` member. Used by both the legacy and streaming builders so the
 /// head contract cannot drift.
 fn table_build_head(
+    fields: &[Value],
     columns: &[&Value],
     column_meta: &[Option<(String, String)>],
     column_values: &std::collections::HashMap<String, Vec<Value>>,
@@ -4229,7 +4424,9 @@ fn table_build_head(
         if let Some(width) = table_column_width(item) {
             cell.insert("width".to_string(), json!(width));
         }
-        if table_is_number_type(data_type) {
+        if table_sparkline_column_enabled(item) {
+            table_apply_sparkline_head(&mut cell, item, fields);
+        } else if table_is_number_type(data_type) {
             cell.insert("type".to_string(), json!("number"));
             cell.insert("formatter".to_string(), json!({}));
             cell.insert("view".to_string(), json!("number"));
@@ -4362,6 +4559,7 @@ fn table_build_typed<'a>(
     params: &Value,
     lang: &str,
     drill: Option<&TableDrill>,
+    sparkline_series: Option<&'a TableSparklineSeriesMap>,
 ) -> Option<StreamTableData<'a>> {
     let mut column_meta: Vec<Option<(String, String)>> = Vec::with_capacity(columns.len());
     let mut column_bars: Vec<bool> = Vec::with_capacity(columns.len());
@@ -4411,12 +4609,13 @@ fn table_build_typed<'a>(
             tree,
             markup,
             background: None,
+            sparkline: None,
         });
     }
     // Totals/placeholder rows are not streamed as normal data. The footer is built
     // exactly like the legacy builder, but only once.
     let mut totals_by_id: Option<std::collections::HashMap<String, Value>> = None;
-    let mut data_rows: &'a [TableRow] = rows;
+    let mut data_rows: Vec<&'a TableRow> = rows.iter().collect();
     if let Some(last) = rows.last() {
         let legend = table_legend_ids(last);
         let mut is_totals = false;
@@ -4431,7 +4630,7 @@ fn table_build_typed<'a>(
             }
         }
         if is_totals || (legend.len() == 1 && placeholder) {
-            data_rows = &rows[..rows.len() - 1];
+            data_rows.pop();
         }
         if is_totals {
             let row = last;
@@ -4447,7 +4646,10 @@ fn table_build_typed<'a>(
             totals_by_id = Some(totals);
         }
     }
-    let first_legend = data_rows.first().map(table_legend_ids).unwrap_or_default();
+    let first_legend = data_rows
+        .first()
+        .map(|row| table_legend_ids(row))
+        .unwrap_or_default();
     let mut index_cache: std::collections::HashMap<String, Option<usize>> =
         std::collections::HashMap::new();
     for column in columns {
@@ -4456,8 +4658,57 @@ fn table_build_typed<'a>(
         }
     }
     let index_for = |guid: &str| -> Option<usize> { index_cache.get(guid).copied().flatten() };
+    if let Some((guid, desc)) = table_sparkline_sort_spec(shared, columns) {
+        if let Some(index) = index_for(&guid) {
+            data_rows.sort_by(|left, right| {
+                let left_value = left
+                    .data
+                    .get(index)
+                    .and_then(table_parse_number)
+                    .unwrap_or(f64::NAN);
+                let right_value = right
+                    .data
+                    .get(index)
+                    .and_then(table_parse_number)
+                    .unwrap_or(f64::NAN);
+                let ordering = left_value
+                    .partial_cmp(&right_value)
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                if desc {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            });
+        }
+    }
     for column in &mut stream_columns {
+        let item = column.item;
         column.index = index_for(column.guid);
+        if table_sparkline_column_enabled(item) {
+            let main = sparkline_series.and_then(|map| map.get(column.guid));
+            let main_dims = main
+                .map(|(dims, _)| dims.iter().map(|guid| index_for(guid)).collect())
+                .unwrap_or_default();
+            let secondary = item
+                .pointer("/sparklineSettings/secondaryGuid")
+                .and_then(Value::as_str)
+                .and_then(|guid| sparkline_series.and_then(|map| map.get(guid)))
+                .map(|series| {
+                    let dims = series.0.iter().map(|guid| index_for(guid)).collect();
+                    (series, dims)
+                });
+            let max_points = item
+                .pointer("/sparklineSettings/maxPoints")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            column.sparkline = Some(TableSparklinePlan {
+                main,
+                main_dims,
+                secondary,
+                max_points,
+            });
+        }
     }
     let mut background_colors: std::collections::HashMap<String, (bool, Vec<Option<String>>)> =
         std::collections::HashMap::new();
@@ -4555,7 +4806,14 @@ fn table_build_typed<'a>(
         .pointer("/extraSettings/pinnedColumns")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let head = table_build_head(columns, &column_meta, &column_values, &column_bars, pinned_columns);
+    let head = table_build_head(
+        fields,
+        columns,
+        &column_meta,
+        &column_values,
+        &column_bars,
+        pinned_columns,
+    );
     let drill_index = drill
         .and_then(|drill| table_index_by_guid(fields, &first_legend, drill.active_guid()));
     let tree_state = table_tree_state(params);
@@ -5082,10 +5340,7 @@ async fn run_table_shared(
         },
     ))
     .await;
-    let mut sparkline_series: std::collections::HashMap<
-        String,
-        (Vec<String>, std::collections::HashMap<String, Vec<(String, Value)>>),
-    > = std::collections::HashMap::new();
+    let mut sparkline_series: TableSparklineSeriesMap = std::collections::HashMap::new();
     for (key, series) in fetched {
         if let Some(series) = series {
             sparkline_series.insert(key, series);
@@ -5093,10 +5348,19 @@ async fn run_table_shared(
     }
     let sparkline_series = (!sparkline_series.is_empty()).then_some(sparkline_series);
     let build_started = std::time::Instant::now();
-    // Typed/borrowed table fast path. Sparkline columns and `TABLE_TYPED=0` keep the
-    // legacy Value builder.
-    let typed = if table_typed_enabled() && !table_has_sparkline_columns(&columns) {
-        table_build_typed(&expanded, &fields, &rows, &columns, params, lang, drill.as_ref())
+    // Typed/borrowed table fast path. Sparkline columns are covered; `TABLE_TYPED=0` and
+    // sparkline options outside the typed allow-list keep the legacy Value builder.
+    let typed = if table_typed_enabled() && !table_sparkline_columns_fallback(&columns) {
+        table_build_typed(
+            &expanded,
+            &fields,
+            &rows,
+            &columns,
+            params,
+            lang,
+            drill.as_ref(),
+            sparkline_series.as_ref(),
+        )
     } else {
         None
     };
@@ -9155,6 +9419,17 @@ mod table_typed_parts_tests {
         params: &Value,
         drill: Option<&TableDrill>,
     ) {
+        assert_table_parity_with_series(shared, fields, rows, params, drill, None);
+    }
+
+    fn assert_table_parity_with_series(
+        shared: &Value,
+        fields: &[Value],
+        rows: &[Value],
+        params: &Value,
+        drill: Option<&TableDrill>,
+        sparkline_series: Option<&TableSparklineSeriesMap>,
+    ) {
         let columns = table_columns(shared);
         assert!(!columns.is_empty(), "test table needs columns");
         let typed_rows: Vec<TableRow> = rows
@@ -9162,18 +9437,180 @@ mod table_typed_parts_tests {
             .cloned()
             .map(TableRow::from_value)
             .collect();
-        let typed = table_build_typed(shared, fields, &typed_rows, &columns, params, "en", drill)
-            .expect("typed table");
+        let typed = table_build_typed(
+            shared,
+            fields,
+            &typed_rows,
+            &columns,
+            params,
+            "en",
+            drill,
+            sparkline_series,
+        )
+        .expect("typed table");
         let mut raw = Vec::new();
         typed.write_raw_json(&mut raw).expect("typed table json");
         drop(typed);
-        let legacy =
-            table_build_data(shared, fields, typed_rows, &columns, drill, params, "en", None);
+        let legacy = table_build_data(
+            shared,
+            fields,
+            typed_rows,
+            &columns,
+            drill,
+            params,
+            "en",
+            sparkline_series,
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&raw).expect("typed json"),
             legacy,
             "typed writer and legacy builder must agree"
         );
+    }
+
+    /// Flat table with an array-valued sparkline column (no granularity query), the full
+    /// set of view options and a sparkline-driven row sort.
+    fn sparkline_array_fixture() -> (Value, Vec<Value>, Vec<Value>) {
+        let fields = vec![
+            json!({"legend_item_id": 0, "id": "region", "title": "Region", "data_type": "string", "role_spec": {"role": "row"}}),
+            json!({"legend_item_id": 1, "id": "trend", "title": "Trend", "data_type": "array_int", "role_spec": {"role": "measure"}}),
+            json!({"legend_item_id": 2, "id": "sales", "title": "Sales", "data_type": "integer"}),
+        ];
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": [
+                    {"guid": "region", "title": "Region", "data_type": "string"},
+                    {"guid": "trend", "title": "Trend", "data_type": "array_int",
+                     "fakeTitle": "Trend \"quoted\"",
+                     "formatting": {"format": "percent", "precision": 1},
+                     "sparklineSettings": {
+                         "enabled": true,
+                         "kind": "line",
+                         "colors": ["#123456", "#abcdef"],
+                         "height": 42,
+                         "showDelta": false,
+                         "limitToColumn": false,
+                         "showTooltips": true,
+                         "layerOrder": ["layer2", "layer1"],
+                         "wafflePoints": 9,
+                         "layer1Kind": "line",
+                         "layer1Color": "#111111",
+                         "layer2Kind": "area",
+                         "layer2Color": "#222222",
+                         "secondaryTitle": "Plan overlay",
+                         "granularityTitle": "Month",
+                         "secondaryDateTitle": "Plan date",
+                         "totalMode": "sum",
+                         "sortGuid": "sales",
+                         "sortDirection": "desc"
+                     }},
+                    {"guid": "sales", "title": "Sales", "data_type": "integer"}
+                ]}]
+            },
+            "extraSettings": {}
+        });
+        let rows = vec![
+            json!({"data": ["A", "[1, 2, 3]", "2"], "legend": [0, 1, 2]}),
+            json!({"data": ["B", [4, 5], "5"], "legend": [0, 1, 2]}),
+            json!({"data": ["C", "not-json", "1"], "legend": [0, 1, 2]}),
+            json!({"data": ["D", null, "9"], "legend": [0, 1, 2]}),
+            json!({"data": ["E", ["7"], "3"], "legend": [0, 1, 2]}),
+        ];
+        (shared, fields, rows)
+    }
+
+    /// Dated sparklines with a granularity query: maxPoints truncation, a sorted row
+    /// order, a second layer aligned to the main periods, a missing secondary point
+    /// (zero-filled), and the raw-array / missing-key / unknown-row fallbacks.
+    fn sparkline_dated_fixture() -> (Value, Vec<Value>, Vec<Value>, TableSparklineSeriesMap) {
+        let fields = vec![
+            json!({"legend_item_id": 0, "id": "region", "title": "Region", "data_type": "string", "role_spec": {"role": "row"}}),
+            json!({"legend_item_id": 1, "id": "spark", "title": "Trend", "data_type": "integer", "role_spec": {"role": "measure"}}),
+            json!({"legend_item_id": 2, "id": "sales", "title": "Sales", "data_type": "integer"}),
+            json!({"legend_item_id": 3, "id": "month", "title": "Month", "data_type": "date", "format": "YYYY-MM"}),
+            json!({"legend_item_id": 4, "id": "spark2", "title": "Plan", "data_type": "integer"}),
+        ];
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": [
+                    {"guid": "region", "title": "Region", "type": "DIMENSION", "data_type": "string"},
+                    {"guid": "spark", "title": "Trend", "data_type": "integer",
+                     "sparklineSettings": {
+                         "enabled": true,
+                         "kind": "combo",
+                         "dateGuid": "month",
+                         "secondaryGuid": "spark2",
+                         "colors": ["#4FC3F7"],
+                         "height": 30,
+                         "maxPoints": 3,
+                         "limitToColumn": true,
+                         "showDelta": true
+                     }},
+                    {"guid": "sales", "title": "Sales", "data_type": "integer"}
+                ]}]
+            },
+            "extraSettings": {}
+        });
+        let mut series: TableSparklineSeriesMap = std::collections::HashMap::new();
+        series.insert(
+            "spark".to_string(),
+            (
+                vec!["region".to_string()],
+                std::collections::HashMap::from([
+                    (
+                        "Europe".to_string(),
+                        vec![
+                            ("2024-01-01".to_string(), json!(10)),
+                            ("2024-02-01".to_string(), json!(30)),
+                            ("2024-03-01".to_string(), json!(20)),
+                            ("2024-04-01".to_string(), json!(40)),
+                        ],
+                    ),
+                    (
+                        "Asia".to_string(),
+                        vec![
+                            ("2024-01-01".to_string(), json!(7)),
+                            ("2024-02-01".to_string(), json!(9)),
+                        ],
+                    ),
+                ]),
+            ),
+        );
+        series.insert(
+            "spark2".to_string(),
+            (
+                vec!["region".to_string()],
+                std::collections::HashMap::from([
+                    (
+                        "Europe".to_string(),
+                        vec![
+                            ("2024-01-01".to_string(), json!(1)),
+                            ("2024-03-01".to_string(), json!(3)),
+                        ],
+                    ),
+                    (
+                        "Asia".to_string(),
+                        vec![("2024-02-01".to_string(), json!(5))],
+                    ),
+                    (
+                        "Africa".to_string(),
+                        vec![
+                            ("2024-05-01".to_string(), json!(8)),
+                            ("2024-06-01".to_string(), json!(9)),
+                        ],
+                    ),
+                ]),
+            ),
+        );
+        let rows = vec![
+            json!({"data": ["Europe", "11", "5"], "legend": [0, 1, 2]}),
+            json!({"data": ["Asia", "3", "8"], "legend": [0, 1, 2]}),
+            json!({"data": ["Africa", "[1, 2]", "2"], "legend": [0, 1, 2]}),
+            json!({"data": ["Unknown", "5", "4"], "legend": [0, 1, 2]}),
+        ];
+        (shared, fields, rows, series)
     }
 
     #[test]
@@ -9297,15 +9734,230 @@ mod table_typed_parts_tests {
     }
 
     #[test]
-    fn sparkline_columns_keep_the_legacy_table_builder() {
+    fn sparkline_typed_gate_allows_known_options_and_falls_back_for_unknown() {
         let plain = json!({"guid": "g", "data_type": "string"});
         let sparkline = json!({
             "guid": "s",
             "data_type": "array_int",
             "sparklineSettings": {"enabled": true, "dateGuid": "d"}
         });
-        assert!(!table_has_sparkline_columns(&[&plain]));
-        assert!(table_has_sparkline_columns(&[&plain, &sparkline]));
+        assert!(!table_sparkline_columns_fallback(&[&plain]));
+        assert!(!table_sparkline_columns_fallback(&[&plain, &sparkline]));
+        for key in TABLE_SPARKLINE_TYPED_SETTINGS {
+            let mut item = sparkline.clone();
+            item["sparklineSettings"]
+                .as_object_mut()
+                .expect("sparkline settings")
+                .insert((*key).to_string(), json!(true));
+            assert!(
+                !table_sparkline_columns_fallback(&[&item]),
+                "known sparkline option {key} must stay on the typed path"
+            );
+        }
+        let mut unknown = sparkline.clone();
+        unknown["sparklineSettings"]
+            .as_object_mut()
+            .expect("sparkline settings")
+            .insert("futureOption".to_string(), json!(true));
+        assert!(table_sparkline_columns_fallback(&[&unknown]));
+        unknown["sparklineSettings"]["enabled"] = json!(false);
+        assert!(
+            !table_sparkline_columns_fallback(&[&unknown]),
+            "a disabled unknown option is an ordinary column"
+        );
+    }
+
+    #[test]
+    fn typed_table_sparkline_array_options_and_row_sort_match_legacy() {
+        let (shared, fields, rows) = sparkline_array_fixture();
+        let columns = table_columns(&shared);
+        assert!(!table_sparkline_columns_fallback(&columns));
+        let params = json!({});
+        assert_table_parity_with_series(&shared, &fields, &rows, &params, None, None);
+
+        let typed_rows: Vec<TableRow> =
+            rows.iter().cloned().map(TableRow::from_value).collect();
+        let legacy = table_build_data(
+            &shared, &fields, typed_rows, &columns, None, &params, "en", None,
+        );
+        let head = &legacy["head"][1];
+        assert_eq!(head["type"], json!("sparkline"));
+        assert_eq!(head["view"], json!("sparkline"));
+        assert_eq!(head["kind"], json!("line"));
+        assert_eq!(head["colors"], json!(["#123456", "#abcdef"]));
+        assert_eq!(head["height"], json!(42));
+        assert_eq!(head["name"], json!("Trend \"quoted\""));
+        assert_eq!(head["formatting"], json!({"format": "percent", "precision": 1}));
+        assert_eq!(head["width"], json!("170px"));
+        assert_eq!(head["sparklineSortGuid"], json!("sales"));
+        assert_eq!(head["sparklineSortDirection"], json!("desc"));
+        assert_eq!(head["limitToColumn"], json!(false));
+        assert_eq!(head["showDelta"], json!(false));
+        assert_eq!(head["layerOrder"], json!(["layer2", "layer1"]));
+        assert_eq!(head["wafflePoints"], json!(9));
+        assert_eq!(head["secondaryTitle"], json!("Plan overlay"));
+        assert_eq!(head["granularityTitle"], json!("Month"));
+        assert_eq!(head["secondaryDateTitle"], json!("Plan date"));
+        assert_eq!(head["totalMode"], json!("sum"));
+
+        let row_values: Vec<&str> = legacy["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["cells"][0]["value"].as_str().expect("row label"))
+            .collect();
+        assert_eq!(row_values, ["D", "B", "E", "A", "C"]);
+        assert_eq!(legacy["rows"][0]["cells"][1]["value"], Value::Null);
+        assert!(legacy["rows"][0]["cells"][1].get("type").is_none());
+        assert_eq!(legacy["rows"][1]["cells"][1]["type"], json!("sparkline"));
+        assert_eq!(legacy["rows"][1]["cells"][1]["value"], json!([4, 5]));
+        assert!(legacy["rows"][1]["cells"][1].get("dates").is_none());
+        assert_eq!(legacy["rows"][2]["cells"][1]["value"], json!(["7"]));
+        assert_eq!(legacy["rows"][3]["cells"][1]["value"], json!([1, 2, 3]));
+        assert_eq!(legacy["rows"][4]["cells"][1]["type"], json!("sparkline"));
+        assert_eq!(legacy["rows"][4]["cells"][1]["value"], Value::Null);
+    }
+
+    #[test]
+    fn typed_table_sparkline_dates_maxpoints_secondary_and_missing_rows_match_legacy() {
+        let (shared, fields, rows, series) = sparkline_dated_fixture();
+        let columns = table_columns(&shared);
+        let params = json!({});
+        assert!(!table_sparkline_columns_fallback(&columns));
+        assert_table_parity_with_series(&shared, &fields, &rows, &params, None, Some(&series));
+
+        let typed_rows: Vec<TableRow> =
+            rows.iter().cloned().map(TableRow::from_value).collect();
+        let legacy = table_build_data(
+            &shared,
+            &fields,
+            typed_rows,
+            &columns,
+            None,
+            &params,
+            "en",
+            Some(&series),
+        );
+        let head = &legacy["head"][1];
+        assert_eq!(head["type"], json!("sparkline"));
+        assert_eq!(head["view"], json!("sparkline"));
+        assert_eq!(head["kind"], json!("combo"));
+        assert_eq!(head["name"], json!("Trend"));
+        assert_eq!(head["dateFormat"], json!("YYYY-MM"));
+        assert_eq!(head["secondaryTitle"], json!("Plan"));
+        assert_eq!(head["limitToColumn"], json!(true));
+        assert_eq!(head["showDelta"], json!(true));
+        assert_eq!(head["width"], json!("170px"));
+
+        let europe = &legacy["rows"][0]["cells"][1];
+        assert_eq!(europe["type"], json!("sparkline"));
+        assert_eq!(europe["value"], json!([30, 20, 40]));
+        assert_eq!(
+            europe["dates"],
+            json!(["2024-02-01", "2024-03-01", "2024-04-01"])
+        );
+        assert_eq!(europe["secondary"], json!([0, 3, 0]));
+        assert_eq!(europe["secondaryDates"], europe["dates"]);
+
+        let asia = &legacy["rows"][1]["cells"][1];
+        assert_eq!(asia["value"], json!([7, 9]));
+        assert_eq!(asia["dates"], json!(["2024-01-01", "2024-02-01"]));
+        assert_eq!(asia["secondary"], json!([0, 5]));
+        assert_eq!(asia["secondaryDates"], asia["dates"]);
+
+        let africa = &legacy["rows"][2]["cells"][1];
+        assert_eq!(africa["value"], json!([1, 2]));
+        assert!(africa.get("dates").is_none());
+        assert_eq!(africa["secondary"], json!([8, 9]));
+        assert_eq!(
+            africa["secondaryDates"],
+            json!(["2024-05-01", "2024-06-01"])
+        );
+
+        let unknown = &legacy["rows"][3]["cells"][1];
+        assert_eq!(unknown["type"], json!("sparkline"));
+        assert_eq!(unknown["value"], Value::Null);
+        assert!(unknown.get("dates").is_none());
+        assert!(unknown.get("secondary").is_none());
+    }
+
+    #[test]
+    fn typed_table_sparkline_without_series_query_matches_legacy() {
+        let (shared, fields, rows, _) = sparkline_dated_fixture();
+        let columns = table_columns(&shared);
+        let params = json!({});
+        assert_table_parity_with_series(&shared, &fields, &rows, &params, None, None);
+
+        let typed_rows: Vec<TableRow> =
+            rows.iter().cloned().map(TableRow::from_value).collect();
+        let legacy = table_build_data(
+            &shared, &fields, typed_rows, &columns, None, &params, "en", None,
+        );
+        // The head still advertises the sparkline view, but without a granularity series
+        // a numeric raw value stays a number cell (legacy gate).
+        assert_eq!(legacy["head"][1]["type"], json!("sparkline"));
+        assert_eq!(legacy["rows"][0]["cells"][1]["type"], json!("number"));
+        assert_eq!(legacy["rows"][0]["cells"][1]["value"], json!(11));
+    }
+
+    #[test]
+    fn typed_table_sparkline_sort_precedence_matches_legacy() {
+        let (shared, fields, rows, series) = sparkline_dated_fixture();
+        let params = json!({});
+        let mut sorted = shared.clone();
+        sorted["visualization"]["placeholders"][0]["items"][1]["sparklineSettings"]["sortGuid"] =
+            json!("sales");
+        sorted["visualization"]["placeholders"][0]["items"][1]["sparklineSettings"]
+            ["sortDirection"] = json!("asc");
+        assert_table_parity_with_series(&sorted, &fields, &rows, &params, None, Some(&series));
+        let sorted_columns = table_columns(&sorted);
+        let typed_rows: Vec<TableRow> =
+            rows.iter().cloned().map(TableRow::from_value).collect();
+        let legacy = table_build_data(
+            &sorted,
+            &fields,
+            typed_rows,
+            &sorted_columns,
+            None,
+            &params,
+            "en",
+            Some(&series),
+        );
+        let labels = |value: &Value| -> Vec<String> {
+            value["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| row["cells"][0]["value"].as_str().expect("label").to_string())
+                .collect()
+        };
+        assert_eq!(labels(&legacy), ["Africa", "Unknown", "Europe", "Asia"]);
+
+        let mut chart_sorted = sorted.clone();
+        chart_sorted["sort"] = json!([{"guid": "sales", "direction": "desc"}]);
+        assert_table_parity_with_series(
+            &chart_sorted,
+            &fields,
+            &rows,
+            &params,
+            None,
+            Some(&series),
+        );
+        let chart_sorted_columns = table_columns(&chart_sorted);
+        let typed_rows: Vec<TableRow> =
+            rows.iter().cloned().map(TableRow::from_value).collect();
+        let legacy = table_build_data(
+            &chart_sorted,
+            &fields,
+            typed_rows,
+            &chart_sorted_columns,
+            None,
+            &params,
+            "en",
+            Some(&series),
+        );
+        // The chart's own sort placeholder wins over the sparkline sort.
+        assert_eq!(labels(&legacy), ["Europe", "Asia", "Africa", "Unknown"]);
     }
 
     #[test]
@@ -9335,7 +9987,7 @@ mod table_typed_parts_tests {
         .map(TableRow::from_value)
         .collect();
         let params = json!({});
-        let typed = table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
+        let typed = table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None, None)
             .expect("typed table");
         assert_eq!(typed.rows_len(), 2);
         let mut raw = Vec::new();
@@ -9417,7 +10069,7 @@ mod table_typed_parts_tests {
             .collect();
         let params = json!({});
         let build = || {
-            table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
+            table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None, None)
                 .expect("typed table")
         };
 
@@ -9552,7 +10204,7 @@ mod table_typed_parts_tests {
                 None,
             );
             let mut typed_value = Vec::new();
-            table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None)
+            table_build_typed(&shared, &fields, &rows, &columns, &params, "en", None, None)
                 .expect("typed table")
                 .write_raw_json(&mut typed_value)
                 .expect("typed table json");
@@ -9588,7 +10240,7 @@ mod table_typed_parts_tests {
 
                 let started = Instant::now();
                 let typed = table_build_typed(
-                    &shared, &fields, &rows, &columns, &params, "en", None,
+                    &shared, &fields, &rows, &columns, &params, "en", None, None,
                 )
                 .expect("typed table");
                 let rows_length = typed.rows_len();
@@ -9606,6 +10258,166 @@ mod table_typed_parts_tests {
                 legacy_ms / typed_ms
             );
         }
+    }
+
+    /// Manual A/B of the flat table with dated sparklines (24 points per row, a second
+    /// aligned layer, maxPoints and sparkline row sorting). Run with:
+    /// `cargo test --release measure_table_sparkline_legacy_vs_typed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_table_sparkline_legacy_vs_typed() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        const ROWS: usize = 200;
+        const POINTS: usize = 24;
+        const ITERATIONS: usize = 20;
+        let fields = vec![
+            json!({"legend_item_id": 0, "id": "region", "title": "Region", "data_type": "string"}),
+            json!({"legend_item_id": 1, "id": "spark", "title": "Trend", "data_type": "integer"}),
+            json!({"legend_item_id": 2, "id": "sales", "title": "Sales", "data_type": "integer"}),
+            json!({"legend_item_id": 3, "id": "f1", "title": "Float", "data_type": "float"}),
+            json!({"legend_item_id": 4, "id": "f2", "title": "Count", "data_type": "integer"}),
+            json!({"legend_item_id": 5, "id": "month", "title": "Month", "data_type": "date", "format": "YYYY-MM"}),
+            json!({"legend_item_id": 6, "id": "secondary", "title": "Plan", "data_type": "integer"}),
+        ];
+        let shared = json!({
+            "visualization": {
+                "id": "flatTable",
+                "placeholders": [{"items": [
+                    {"guid": "region", "title": "Region", "data_type": "string"},
+                    {"guid": "spark", "title": "Trend", "data_type": "integer",
+                     "sparklineSettings": {
+                         "enabled": true, "kind": "combo", "dateGuid": "month",
+                         "secondaryGuid": "secondary", "limitToColumn": true,
+                         "showDelta": true, "sortGuid": "sales", "sortDirection": "desc"
+                     }},
+                    {"guid": "sales", "title": "Sales", "data_type": "integer"},
+                    {"guid": "f1", "title": "Float", "data_type": "float"},
+                    {"guid": "f2", "title": "Count", "data_type": "integer"}
+                ]}]
+            },
+            "extraSettings": {}
+        });
+        let columns = table_columns(&shared);
+        let mut series: TableSparklineSeriesMap = std::collections::HashMap::new();
+        let mut main = std::collections::HashMap::new();
+        let mut secondary = std::collections::HashMap::new();
+        for row in 0..ROWS {
+            let key = format!("region-{row:03}");
+            main.insert(
+                key.clone(),
+                (0..POINTS)
+                    .map(|point| {
+                        (
+                            format!("2024-01-{:02}", point + 1),
+                            json!((row * 31 + point * 7) % 97),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            secondary.insert(
+                key,
+                (0..POINTS)
+                    .map(|point| {
+                        (
+                            format!("2024-01-{:02}", point + 1),
+                            json!((row * 13 + point * 5) % 61),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        series.insert("spark".to_string(), (vec!["region".to_string()], main));
+        series.insert(
+            "secondary".to_string(),
+            (vec!["region".to_string()], secondary),
+        );
+        let rows: Vec<TableRow> = (0..ROWS)
+            .map(|row| {
+                let sale = (row * 17 + 3) % 211;
+                TableRow {
+                    data: vec![
+                        json!(format!("region-{row:03}")),
+                        json!(1000 + row),
+                        json!(sale),
+                        json!(0.25 + (row % 19) as f64 * 0.5),
+                        json!((row * 11) % 53),
+                    ],
+                    legend: vec![0, 1, 2, 3, 4],
+                }
+            })
+            .collect();
+        let params = json!({});
+
+        let legacy_value = table_build_data(
+            &shared,
+            &fields,
+            rows.clone(),
+            &columns,
+            None,
+            &params,
+            "en",
+            Some(&series),
+        );
+        assert_eq!(legacy_value["rows"][0]["cells"][1]["type"], json!("sparkline"));
+        let mut typed_value = Vec::new();
+        table_build_typed(
+            &shared, &fields, &rows, &columns, &params, "en", None, Some(&series),
+        )
+        .expect("typed table")
+        .write_raw_json(&mut typed_value)
+        .expect("typed table json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&typed_value).expect("typed json"),
+            legacy_value
+        );
+
+        let mut legacy_time = Duration::ZERO;
+        let mut typed_time = Duration::ZERO;
+        for _ in 0..ITERATIONS {
+            let owned_rows = rows.clone();
+            let started = Instant::now();
+            let legacy = table_build_data(
+                &shared,
+                &fields,
+                owned_rows,
+                &columns,
+                None,
+                &params,
+                "en",
+                Some(&series),
+            );
+            let rows_length = legacy
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let config = table_config(&shared, &params, None, rows_length);
+            let bytes = serde_json::to_vec(&legacy).expect("legacy json");
+            legacy_time += started.elapsed();
+            black_box((bytes, config));
+
+            let started = Instant::now();
+            let typed = table_build_typed(
+                &shared, &fields, &rows, &columns, &params, "en", None, Some(&series),
+            )
+            .expect("typed table");
+            let rows_length = typed.rows_len();
+            let mut bytes = Vec::new();
+            typed.write_raw_json(&mut bytes).expect("typed table json");
+            let config = table_config(&shared, &params, None, rows_length);
+            typed_time += started.elapsed();
+            black_box((bytes, config));
+        }
+        let legacy_ms = legacy_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        let typed_ms = typed_time.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        println!(
+            "table sparkline {ROWS}x5 ({POINTS} points, combo + secondary + sort): \
+             legacy builder+config+json {legacy_ms:.3} ms, \
+             typed builder+config+raw {typed_ms:.3} ms ({:.2}x faster, {:.3} ms saved)",
+            legacy_ms / typed_ms,
+            legacy_ms - typed_ms
+        );
     }
 
     #[test]
