@@ -49,6 +49,7 @@ mod meta_api;
 mod workbook_queue;
 mod meta_manager;
 mod geo_engine;
+mod geo_view;
 mod gravity_bar;
 mod gravity_line;
 mod gravity_scatter;
