@@ -5558,6 +5558,10 @@ async fn run_rust_pivot(
     // Bench mock (`DL_MOCK_INPROC`): when the canned `/pivot` body parses into the typed
     // data-api DTO, take the same typed fast path as the in-process data-api (no DB, no
     // data-api). Datasets whose fixture does not parse keep the JSON mock path.
+    // The main pivot query and the sparkline-series query are independent (sparklines only
+    // need the config/dataset metadata), so issue both data-api calls concurrently instead
+    // of waiting for the pivot result before starting the second SQL query.
+    let pivot_future = async {
     let bench_typed = if crate::bench_mock::enabled() {
         crate::bench_mock::pivot_typed(dataset)
     } else {
@@ -5633,7 +5637,13 @@ async fn run_rust_pivot(
             size: outcome.json_len,
             body,
         }
+    };        Ok::<PivotFetched, (StatusCode, String)>(fetched)
     };
+    let (pivot_result, sparklines) = tokio::join!(
+        pivot_future,
+        build_pivot_sparklines(state, scope, dataset, &revision, &dataset_fields, &params, shared),
+    );
+    let fetched = pivot_result?;
     let (status, size) = match &fetched {
         PivotFetched::Typed { status, size, .. } => (*status, *size),
         PivotFetched::Json { status, size, .. } => (*status, *size),
@@ -5681,16 +5691,6 @@ async fn run_rust_pivot(
     }
     let fetch_ended = std::time::Instant::now();
     let build_started = std::time::Instant::now();
-    let sparklines = build_pivot_sparklines(
-        state,
-        scope,
-        dataset,
-        &revision,
-        &dataset_fields,
-        &params,
-        shared,
-    )
-    .await;
     // Typed fast path straight from the `PivotResponse`; the Value body is materialized
     // only when the simple view does not apply (the legacy builders then take over).
     let mut materialized_body: Option<Value> = None;
