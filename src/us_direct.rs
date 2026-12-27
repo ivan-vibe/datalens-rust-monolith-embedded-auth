@@ -772,10 +772,16 @@ async fn bundle_from_cached_graph(
             (Arc::clone(&entry.value), entry.token, entry.stored.elapsed() >= ttl)
         };
         if expired {
+            if let Ok(mut graphs) = bundle_graphs().lock() {
+                graphs.remove(&entry_key(chart_id, branch));
+            }
             return None;
         }
         let decoded = decode_entry_id(id)?;
         if tokens.get(&decoded) != Some(&token) {
+            if let Ok(mut graphs) = bundle_graphs().lock() {
+                graphs.remove(&entry_key(chart_id, branch));
+            }
             return None;
         }
         if validate_access(&value).is_err() {
