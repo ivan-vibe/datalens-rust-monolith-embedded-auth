@@ -126,6 +126,7 @@ static ENTRY_HITS: AtomicU64 = AtomicU64::new(0);
 static ENTRY_MISSES: AtomicU64 = AtomicU64::new(0);
 static ENTRY_STALE: AtomicU64 = AtomicU64::new(0);
 static ENTRY_STORES: AtomicU64 = AtomicU64::new(0);
+static ENTRY_BATCH_CHECKS: AtomicU64 = AtomicU64::new(0);
 
 /// Offline US mock: `US_MOCK_DIR` points at one JSON file per entry id. Used by the engine-only
 /// stress harness so no US SQL runs at all (files are read once and kept as `Arc<Value>`).
@@ -487,6 +488,7 @@ pub fn entry_cache_json() -> Value {
         "misses": ENTRY_MISSES.load(Ordering::Relaxed),
         "stale": ENTRY_STALE.load(Ordering::Relaxed),
         "stores": ENTRY_STORES.load(Ordering::Relaxed),
+        "batch_checks": ENTRY_BATCH_CHECKS.load(Ordering::Relaxed),
         "validated": true,
     })
 }
@@ -701,6 +703,93 @@ fn bundle_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("US_DIRECT_BUNDLE", true))
 }
 
+/// Dependency hint of a saved chart: which US entries its bundle contained on the last
+/// successful read. The hint is only ever *validated* against the same US metadata table
+/// (never against a dataset's own database); if any token moved the normal per-entry path
+/// re-reads the chart and rebuilds the hint.
+struct BundleGraph {
+    dataset_ids: Vec<String>,
+    connection_ids: Vec<String>,
+}
+
+fn bundle_graphs() -> &'static Mutex<HashMap<EntryKey, Arc<BundleGraph>>> {
+    static GRAPHS: OnceLock<Mutex<HashMap<EntryKey, Arc<BundleGraph>>>> = OnceLock::new();
+    GRAPHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_bundle_graph(
+    chart_id: &str,
+    branch: &str,
+    dataset_ids: &[String],
+    connection_ids: &[String],
+) {
+    let graph = Arc::new(BundleGraph {
+        dataset_ids: dataset_ids.to_vec(),
+        connection_ids: connection_ids.to_vec(),
+    });
+    if let Ok(mut graphs) = bundle_graphs().lock() {
+        if graphs.len() >= entry_cache_max() {
+            graphs.clear();
+        }
+        graphs.insert(entry_key(chart_id, branch), graph);
+    }
+}
+
+/// Warm-chart fast path: one `entry_freshness_many` SQL instead of the chart -> datasets ->
+/// connections chain of single-entry freshness queries. Every cached value is still checked
+/// against its current US token before it can enter the bundle; any mismatch, expiry, eviction
+/// or changed dependency graph returns `None` and the ordinary bundle path re-reads.
+async fn bundle_from_cached_graph(
+    state: &us_rs::state::AppState,
+    chart_id: &str,
+    branch: &str,
+) -> Option<Bundle> {
+    let ttl = entry_cache_ttl();
+    if ttl.is_zero() {
+        return None;
+    }
+    let graph = bundle_graphs()
+        .lock()
+        .ok()?
+        .get(&entry_key(chart_id, branch))
+        .cloned()?;
+    let mut ids: Vec<String> = Vec::with_capacity(1 + graph.dataset_ids.len() + graph.connection_ids.len());
+    ids.push(chart_id.to_string());
+    for id in graph.dataset_ids.iter().chain(graph.connection_ids.iter()) {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    let tokens = us_rs::api::entries::entry_freshness_many(state, &ids)
+        .await
+        .ok()?;
+    let mut bundle = Bundle::default();
+    for id in &ids {
+        let key = entry_key(id, branch);
+        let (value, token, expired) = {
+            let cache = entry_cache().lock().ok()?;
+            let entry = cache.get(&key)?;
+            (Arc::clone(&entry.value), entry.token, entry.stored.elapsed() >= ttl)
+        };
+        if expired {
+            return None;
+        }
+        let decoded = decode_entry_id(id)?;
+        if tokens.get(&decoded) != Some(&token) {
+            return None;
+        }
+        if validate_access(&value).is_err() {
+            return None;
+        }
+        ENTRY_HITS.fetch_add(1, Ordering::Relaxed);
+        bundle.insert_arc(value);
+    }
+    bundle.datasets = graph.dataset_ids.len();
+    bundle.connections = graph.connection_ids.len();
+    ENTRY_BATCH_CHECKS.fetch_add(1, Ordering::Relaxed);
+    Some(bundle)
+}
+
 /// Fetch the request-scoped US bundle in one call: `chart_entry_id` (when the request names
 /// one) + `dataset_ids` + the datasets' connections. Every read goes through the process-wide
 /// entry cache (`US_ENTRY_CACHE_TTL_SECS`), so a dashboard's charts share one `Arc<Value>` per
@@ -713,6 +802,15 @@ pub async fn bundle(chart_entry_id: Option<&str>, dataset_ids: &[String], branch
     let Some(state) = US_STATE.get() else {
         return Bundle::default();
     };
+    // A saved chart's warm path: the previous bundle recorded its dependency ids, and a
+    // single US freshness query validates the chart, datasets and connections together.
+    if dataset_ids.is_empty() && us_mock_dir().is_none() {
+        if let Some(chart_id) = chart_entry_id {
+            if let Some(bundle) = bundle_from_cached_graph(state, chart_id, branch).await {
+                return bundle;
+            }
+        }
+    }
     let mut bundle = Bundle::default();
     let entry = match chart_entry_id {
         Some(entry_id) => match read_entry_cached(state, entry_id, branch).await {
@@ -766,6 +864,11 @@ pub async fn bundle(chart_entry_id: Option<&str>, dataset_ids: &[String], branch
     }
     if let Some(entry) = entry {
         bundle.insert_arc(entry);
+    }
+    if us_mock_dir().is_none() {
+        if let Some(chart_id) = chart_entry_id {
+            store_bundle_graph(chart_id, branch, &ids, &connection_ids);
+        }
     }
     tracing::debug!(
         entry = chart_entry_id.unwrap_or_default(),

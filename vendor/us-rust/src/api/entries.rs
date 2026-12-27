@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -780,6 +781,45 @@ pub async fn entry_freshness(
             updated_at_ms,
         })
     }))
+}
+
+/// Read the same freshness tokens for several entries in one replica query.
+///
+/// The rows come from the same US `entries` table as [`entry_freshness`]; this is strictly a
+/// metadata query (never the dataset's own database). The result is keyed by the numeric
+/// entry id; deleted/missing entries are absent, exactly like `entry_freshness` returning
+/// `None`. Callers still compare each token with their cached token before serving anything.
+pub async fn entry_freshness_many(
+    state: &AppState,
+    raw_entry_ids: &[String],
+) -> Result<HashMap<i64, EntryFreshness>, ApiError> {
+    let mut ids = Vec::with_capacity(raw_entry_ids.len());
+    for raw in raw_entry_ids {
+        ids.push(decode_id(raw).map_err(|_| ApiError::invalid_entry_id(raw))?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let rows: Vec<(i64, Option<i64>, Option<i64>, bool, i64)> = sqlx::query_as(
+        "SELECT entry_id, saved_id, published_id, is_deleted, \
+         (EXTRACT(EPOCH FROM updated_at) * 1000)::bigint \
+         FROM entries WHERE entry_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&state.db.replica)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(entry_id, saved_id, published_id, is_deleted, updated_at_ms)| {
+            (!is_deleted).then_some((
+                entry_id,
+                EntryFreshness {
+                    saved_id,
+                    published_id,
+                    updated_at_ms,
+                },
+            ))
+        })
+        .collect())
 }
 
 /// Read one entry and return the `GET /private/entries/{id}` JSON.
