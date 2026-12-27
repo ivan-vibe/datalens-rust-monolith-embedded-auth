@@ -1,0 +1,1119 @@
+{
+ "polygons_gradient": {
+  "config": {
+   "extraSettings": {
+    "legendMode": "show"
+   },
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "geopolygon",
+      "layerSettings": {
+       "type": "geopolygon",
+       "id": "regions",
+       "name": "Regions",
+       "alpha": 80
+      },
+      "placeholders": [
+       {
+        "id": "geopolygon",
+        "items": [
+         {
+          "guid": "poly",
+          "title": "Polygon",
+          "data_type": "geopolygon"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [
+        {
+         "guid": "value",
+         "title": "Delivered, %",
+         "data_type": "float",
+         "type": "MEASURE"
+        }
+       ],
+       "colorsConfig": {
+        "gradientMode": "3-point",
+        "gradientPalette": "orange-gray-blue"
+       },
+       "geopointsConfig": {},
+       "tooltips": [
+        {
+         "guid": "name",
+         "title": "Region",
+         "data_type": "string"
+        }
+       ],
+       "labels": [],
+       "sort": []
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "poly",
+      "title": "Polygon",
+      "data_type": "geopolygon",
+      "legend_item_id": 0
+     },
+     {
+      "id": "value",
+      "title": "Delivered, %",
+      "data_type": "float",
+      "legend_item_id": 1
+     },
+     {
+      "id": "name",
+      "title": "Region",
+      "data_type": "string",
+      "legend_item_id": 2
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[[[56.1, 37.62], [56.0881, 37.7106], [56.0531, 37.795], [55.9975, 37.8675], [55.925, 37.9231], [55.8406, 37.9581], [55.75, 37.97], [55.6594, 37.9581], [55.575, 37.9231], [55.5025, 37.8675], [55.4469, 37.795], [55.4119, 37.7106], [55.4, 37.62], [55.4119, 37.5294], [55.4469, 37.445], [55.5025, 37.3725], [55.575, 37.3169], [55.6594, 37.2819], [55.75, 37.27], [55.8406, 37.2819], [55.925, 37.3169], [55.9975, 37.3725], [56.0531, 37.445], [56.0881, 37.5294], [56.1, 37.62]]]",
+         0.2,
+         "Москва"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "[[[57.21, 35.9], [57.1981, 35.9906], [57.1631, 36.075], [57.1075, 36.1475], [57.035, 36.2031], [56.9506, 36.2381], [56.86, 36.25], [56.7694, 36.2381], [56.685, 36.2031], [56.6125, 36.1475], [56.5569, 36.075], [56.5219, 35.9906], [56.51, 35.9], [56.5219, 35.8094], [56.5569, 35.725], [56.6125, 35.6525], [56.685, 35.5969], [56.7694, 35.5619], [56.86, 35.55], [56.9506, 35.5619], [57.035, 35.5969], [57.1075, 35.6525], [57.1631, 35.725], [57.1981, 35.8094], [57.21, 35.9]]]",
+         0.55,
+         "Тверь"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "[[[56.14, 49.12], [56.1281, 49.2106], [56.0931, 49.295], [56.0375, 49.3675], [55.965, 49.4231], [55.8806, 49.4581], [55.79, 49.47], [55.6994, 49.4581], [55.615, 49.4231], [55.5425, 49.3675], [55.4869, 49.295], [55.4519, 49.2106], [55.44, 49.12], [55.4519, 49.0294], [55.4869, 48.945], [55.5425, 48.8725], [55.615, 48.8169], [55.6994, 48.7819], [55.79, 48.77], [55.8806, 48.7819], [55.965, 48.8169], [56.0375, 48.8725], [56.0931, 48.945], [56.1281, 49.0294], [56.14, 49.12]]]",
+         0.8,
+         "Казань"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "[[[43.95, 39.73], [43.9381, 39.8206], [43.9031, 39.905], [43.8475, 39.9775], [43.775, 40.0331], [43.6906, 40.0681], [43.6, 40.08], [43.5094, 40.0681], [43.425, 40.0331], [43.3525, 39.9775], [43.2969, 39.905], [43.2619, 39.8206], [43.25, 39.73], [43.2619, 39.6394], [43.2969, 39.555], [43.3525, 39.4825], [43.425, 39.4269], [43.5094, 39.3919], [43.6, 39.38], [43.6906, 39.3919], [43.775, 39.4269], [43.8475, 39.4825], [43.9031, 39.555], [43.9381, 39.6394], [43.95, 39.73]]]",
+         null,
+         "Сочи"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "не JSON",
+         0.5,
+         "Битая геометрия"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ },
+ "points_measure": {
+  "config": {
+   "extraSettings": {},
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "geopoint",
+      "layerSettings": {
+       "type": "geopoint",
+       "id": "points",
+       "name": "Points",
+       "alpha": 100
+      },
+      "placeholders": [
+       {
+        "id": "geopoint",
+        "items": [
+         {
+          "guid": "point",
+          "title": "Points",
+          "data_type": "geopoint"
+         }
+        ]
+       },
+       {
+        "id": "size",
+        "items": [
+         {
+          "guid": "size",
+          "title": "Clients",
+          "data_type": "integer",
+          "type": "MEASURE"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [
+        {
+         "guid": "price",
+         "title": "Price",
+         "data_type": "float",
+         "type": "MEASURE"
+        }
+       ],
+       "colorsConfig": {
+        "gradientMode": "3-point",
+        "gradientPalette": "orange-gray-blue"
+       },
+       "geopointsConfig": {
+        "radius": 4,
+        "minRadius": 1,
+        "maxRadius": 3
+       },
+       "tooltips": [
+        {
+         "guid": "label",
+         "title": "Label",
+         "data_type": "string"
+        },
+        {
+         "guid": "price",
+         "title": "Price",
+         "data_type": "float"
+        }
+       ],
+       "labels": [
+        {
+         "guid": "label",
+         "title": "Label",
+         "data_type": "string"
+        }
+       ],
+       "sort": []
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "point",
+      "title": "Points",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     },
+     {
+      "id": "size",
+      "title": "Clients",
+      "data_type": "integer",
+      "legend_item_id": 1
+     },
+     {
+      "id": "label",
+      "title": "Label",
+      "data_type": "string",
+      "legend_item_id": 2
+     },
+     {
+      "id": "price",
+      "title": "Price",
+      "data_type": "float",
+      "legend_item_id": 3
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[37.6173, 55.7558]",
+         10,
+         "Москва",
+         1.5
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3
+        ]
+       },
+       {
+        "data": [
+         "[30.3351, 59.9343]",
+         20,
+         "Санкт-Петербург",
+         2.5
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3
+        ]
+       },
+       {
+        "data": [
+         "[49.1064, 55.7963]",
+         30,
+         "Казань",
+         3.5
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3
+        ]
+       },
+       {
+        "data": [
+         "[39.7231, 43.5855]",
+         null,
+         "Сочи",
+         null
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3
+        ]
+       },
+       {
+        "data": [
+         "not a coordinate",
+         40,
+         "skip",
+         4.5
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ },
+ "cluster_dictionary": {
+  "config": {
+   "extraSettings": {},
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "geopoint-with-cluster",
+      "layerSettings": {
+       "type": "geopoint-with-cluster",
+       "id": "clusters",
+       "name": "Clusters",
+       "alpha": 100
+      },
+      "placeholders": [
+       {
+        "id": "geopoint",
+        "items": [
+         {
+          "guid": "point",
+          "title": "Points",
+          "data_type": "geopoint"
+         }
+        ]
+       },
+       {
+        "id": "size",
+        "items": [
+         {
+          "guid": "size",
+          "title": "Clients",
+          "data_type": "integer",
+          "type": "MEASURE"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [
+        {
+         "guid": "kind",
+         "title": "Kind",
+         "data_type": "string",
+         "type": "DIMENSION"
+        }
+       ],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [
+        {
+         "guid": "kind",
+         "title": "Kind",
+         "data_type": "string"
+        }
+       ],
+       "labels": [],
+       "sort": []
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "point",
+      "title": "Points",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     },
+     {
+      "id": "size",
+      "title": "Clients",
+      "data_type": "integer",
+      "legend_item_id": 1
+     },
+     {
+      "id": "kind",
+      "title": "Kind",
+      "data_type": "string",
+      "legend_item_id": 2
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[37.6173, 55.7558]",
+         10,
+         "shop"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "[37.64, 55.76]",
+         20,
+         "cafe"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "[37.62, 55.75]",
+         30,
+         "shop"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       },
+       {
+        "data": [
+         "[37.66, 55.77]",
+         40,
+         "park"
+        ],
+        "legend": [
+         0,
+         1,
+         2
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ },
+ "heatmap_traffic": {
+  "config": {
+   "extraSettings": {
+    "legendMode": "hide"
+   },
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "heatmap",
+      "layerSettings": {
+       "type": "heatmap",
+       "id": "heat",
+       "name": "Heat",
+       "alpha": 100
+      },
+      "placeholders": [
+       {
+        "id": "heatmap",
+        "items": [
+         {
+          "guid": "heat",
+          "title": "Points",
+          "data_type": "geopoint"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [
+        {
+         "guid": "traffic",
+         "title": "Traffic",
+         "data_type": "float",
+         "type": "MEASURE"
+        }
+       ],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [],
+       "labels": [],
+       "sort": []
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "heat",
+      "title": "Points",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     },
+     {
+      "id": "traffic",
+      "title": "Traffic",
+      "data_type": "float",
+      "legend_item_id": 1
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[37.5, 55.7]",
+         0
+        ],
+        "legend": [
+         0,
+         1
+        ]
+       },
+       {
+        "data": [
+         "[37.6, 55.8]",
+         1.5
+        ],
+        "legend": [
+         0,
+         1
+        ]
+       },
+       {
+        "data": [
+         "[37.7, 55.9]",
+         4
+        ],
+        "legend": [
+         0,
+         1
+        ]
+       },
+       {
+        "data": [
+         "[37.8, 56.0]",
+         10
+        ],
+        "legend": [
+         0,
+         1
+        ]
+       },
+       {
+        "data": [
+         "[37.9, 56.1]",
+         null
+        ],
+        "legend": [
+         0,
+         1
+        ]
+       },
+       {
+        "data": [
+         "bad",
+         2
+        ],
+        "legend": [
+         0,
+         1
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ },
+ "polyline_routes": {
+  "config": {
+   "extraSettings": {},
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "polyline",
+      "layerSettings": {
+       "type": "polyline",
+       "id": "routes",
+       "name": "Routes",
+       "alpha": 100
+      },
+      "placeholders": [
+       {
+        "id": "polyline",
+        "items": [
+         {
+          "guid": "line",
+          "title": "Line",
+          "data_type": "geopoint"
+         }
+        ],
+        "settings": {
+         "polylinePoints": "on"
+        }
+       },
+       {
+        "id": "grouping",
+        "items": [
+         {
+          "guid": "group",
+          "title": "Route",
+          "data_type": "string"
+         }
+        ]
+       },
+       {
+        "id": "measures",
+        "items": [
+         {
+          "guid": "measure",
+          "title": "Cars",
+          "data_type": "integer"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [
+        {
+         "guid": "color",
+         "title": "Zone",
+         "data_type": "string",
+         "type": "DIMENSION"
+        }
+       ],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [],
+       "labels": [],
+       "sort": [
+        {
+         "guid": "sort",
+         "title": "Day",
+         "data_type": "date",
+         "format": "DD.MM.YYYY"
+        }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "line",
+      "title": "Line",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     },
+     {
+      "id": "group",
+      "title": "Route",
+      "data_type": "string",
+      "legend_item_id": 1
+     },
+     {
+      "id": "measure",
+      "title": "Cars",
+      "data_type": "integer",
+      "legend_item_id": 2
+     },
+     {
+      "id": "color",
+      "title": "Zone",
+      "data_type": "string",
+      "legend_item_id": 3
+     },
+     {
+      "id": "sort",
+      "title": "Day",
+      "data_type": "date",
+      "legend_item_id": 4
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[32.0, 34.0]",
+         "A",
+         5,
+         "A",
+         "2020-02-01"
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "data": [
+         "[33.0, 35.0]",
+         "A",
+         7,
+         "A",
+         "2020-02-02"
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "data": [
+         "[34.0, 36.0]",
+         "A",
+         9,
+         "A",
+         "2020-02-03"
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "data": [
+         "[32.5, 34.5]",
+         "B",
+         2,
+         "B",
+         "2020-02-01"
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "data": [
+         "[33.5, 35.5]",
+         "B",
+         4,
+         "B",
+         "2020-02-02"
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       },
+       {
+        "data": [
+         "[34.5, 36.5]",
+         "B",
+         6,
+         "B",
+         "2020-02-03"
+        ],
+        "legend": [
+         0,
+         1,
+         2,
+         3,
+         4
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ },
+ "multi_layer": {
+  "config": {
+   "extraSettings": {},
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "geopolygon",
+      "layerSettings": {
+       "type": "geopolygon",
+       "id": "regions",
+       "name": "Regions",
+       "alpha": 80
+      },
+      "placeholders": [
+       {
+        "id": "geopolygon",
+        "items": [
+         {
+          "guid": "poly",
+          "title": "Polygon",
+          "data_type": "geopolygon"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [],
+       "labels": [],
+       "sort": []
+      }
+     },
+     {
+      "id": "geopoint",
+      "layerSettings": {
+       "type": "geopoint",
+       "id": "points",
+       "name": "Points",
+       "alpha": 60
+      },
+      "placeholders": [
+       {
+        "id": "geopoint",
+        "items": [
+         {
+          "guid": "point",
+          "title": "Point",
+          "data_type": "geopoint"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [],
+       "labels": [],
+       "sort": []
+      }
+     },
+     {
+      "id": "heatmap",
+      "layerSettings": {
+       "type": "heatmap",
+       "id": "heat",
+       "name": "Heat",
+       "alpha": 100
+      },
+      "placeholders": [
+       {
+        "id": "heatmap",
+        "items": [
+         {
+          "guid": "heat_p",
+          "title": "Heat",
+          "data_type": "geopoint"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [],
+       "labels": [],
+       "sort": []
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "poly",
+      "title": "Polygon",
+      "data_type": "geopolygon",
+      "legend_item_id": 0
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[[[55.9, 37.5], [55.8732, 37.6], [55.8, 37.6732], [55.7, 37.7], [55.6, 37.6732], [55.5268, 37.6], [55.5, 37.5], [55.5268, 37.4], [55.6, 37.3268], [55.7, 37.3], [55.8, 37.3268], [55.8732, 37.4], [55.9, 37.5]]]"
+        ],
+        "legend": [
+         0
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   },
+   {
+    "fields": [
+     {
+      "id": "point",
+      "title": "Point",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[37.61, 55.75]"
+        ],
+        "legend": [
+         0
+        ]
+       },
+       {
+        "data": [
+         "[37.62, 55.76]"
+        ],
+        "legend": [
+         0
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   },
+   {
+    "fields": [
+     {
+      "id": "heat_p",
+      "title": "Heat",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     }
+    ],
+    "result_data": [
+     {
+      "rows": [
+       {
+        "data": [
+         "[37.63, 55.77]"
+        ],
+        "legend": [
+         0
+        ]
+       }
+      ]
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ },
+ "empty_points": {
+  "config": {
+   "extraSettings": {},
+   "datasetsPartialFields": [],
+   "visualization": {
+    "id": "geolayer",
+    "layers": [
+     {
+      "id": "geopoint",
+      "layerSettings": {
+       "type": "geopoint",
+       "id": "points",
+       "name": "Points",
+       "alpha": 100
+      },
+      "placeholders": [
+       {
+        "id": "geopoint",
+        "items": [
+         {
+          "guid": "point",
+          "title": "Points",
+          "data_type": "geopoint"
+         }
+        ]
+       }
+      ],
+      "commonPlaceholders": {
+       "colors": [],
+       "colorsConfig": {},
+       "geopointsConfig": {},
+       "tooltips": [],
+       "labels": [],
+       "sort": []
+      }
+     }
+    ]
+   }
+  },
+  "bodies": [
+   {
+    "fields": [
+     {
+      "id": "point",
+      "title": "Points",
+      "data_type": "geopoint",
+      "legend_item_id": 0
+     }
+    ],
+    "result_data": [
+     {
+      "rows": []
+     }
+    ],
+    "blocks": [
+     {
+      "query": "select geo from demo"
+     }
+    ],
+    "data_export_forbidden": false
+   }
+  ]
+ }
+}

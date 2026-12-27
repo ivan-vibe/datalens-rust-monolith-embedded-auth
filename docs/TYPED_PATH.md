@@ -49,10 +49,39 @@ Typed-таблица включена по умолчанию (`TABLE_TYPED=0` �
 
 ## Geo
 
-Typed input (`result_typed`) без `to_value`; размер ответа из `outcome.json_len`;
-config/highcharts пишутся через `Envelope` без промежуточных String; убраны клоны
-`request.body` и др. `build_data` geo по-прежнему Value (кандидат на следующий шаг).
+- Вход: `result_typed` без `to_value`; размер ответа из `outcome.json_len`;
+  config/highcharts пишутся через `Envelope` без промежуточных String; убраны клоны
+  `request.body` и др.
+- `geo_view` + `geo_engine::build_data_view_typed`: типизированный `GeoDataView`
+  (enum слоёв `PolygonLayerView`, `PointLayerView`, `ClusterLayerView`,
+  `HeatmapLayerView`, `PolylineLayerView`), ручной `Serialize` пишет каждый feature
+  прямо в `raw_envelope::Envelope` через `GeoData::View` (`member_serialize("data")`).
+- Координаты парсятся сразу в `GeoCoord` (маленькое JSON-дерево без объектов;
+  числа сохраняют integer/float вид), tooltip-и — `TooltipEntry` со строками,
+  опции/свойства feature — типизированные структуры. Layer-level `options` — тот же
+  маленький `Map<String, Value>` (один объект на слой, не на строку), что и в legacy;
+  хелперы `*_layer_options` общие с legacy-билдером.
+- Покрыто: все geo-билдеры — geopolygon (gradient/dictionary цвета, borders, tooltips),
+  geopoint, geopoint-with-cluster (size, labels, цвета, tooltips), heatmap (weights,
+  gradient), polyline (grouping, measures, цвет, date sort, points); одно- и
+  многослойные конфиги, пустые rows.
+- Gate/fallback: `build_data_view_typed` возвращает `None`, и `run` идёт в legacy
+  `build_data` (Value), если coordinate-ячейка — уже JSON-массив в памяти (legacy его
+  принимает), если в разобранном coordinate-массиве есть object-leaf, а также для
+  неизвестного типа слоя / отсутствующего placeholder / отсутствующего fetch
+  (ошибку затем печатает legacy). `GEO_TYPED=0|false|off` принудительно включает
+  legacy (A/B-переключатель).
+- Differential-тесты: `typed_*` в `geo_engine::tests` + `geo_view::tests` сравнивают
+  `serde_json::Value`, wire-bytes (`to_vec`) и union bounds с legacy; включает
+  `scripts/fixtures/charts/geo_typed_parity.json` (7 сценариев: все типы слоёв,
+  многослойный конфиг, пустой результат).
+- DB-free бенч: `measure_geo_typed_view_against_legacy_value` (`#[ignore]`):
+  `cargo test --release measure_geo_typed_view -- --ignored --nocapture` — build +
+  сериализация `data` в `Envelope`, 10 итераций. Замер (release, этот Mac, второй
+  прогон): polygons 240×48 — 2.99 → 1.37 ms (2.18x); points 4000 — 14.25 → 4.45 ms
+  (3.20x); cluster 2000 — 6.75 → 2.17 ms (3.11x); heatmap 3000 — 3.48 → 1.44 ms
+  (2.42x); polyline 1200 — 11.88 → 4.97 ms (2.39x). Wire-bytes равны везде.
 
 ## Проверка
 
-`cargo test --release` — 227 passed, 8 ignored (на момент релиза v0.1.4).
+`cargo test --release` — 242 passed, 9 ignored (после geo typed view).

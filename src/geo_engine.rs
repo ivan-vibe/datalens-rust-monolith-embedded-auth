@@ -34,6 +34,11 @@ use serde_json::{json, Map, Value};
 use crate::data_direct;
 use crate::engine_main::AppState;
 use crate::graph_engine::{self, DatasetInfo, GraphFetched, GraphPrepared};
+use crate::geo_view::{
+    GeoBoundsView, GeoCoord, GeoData, GeoDataView, GeoLayerView, GeoPointChild, GeoPointProperties,
+    HeatmapLayerView, HeatmapPoint, PointLayerView, ClusterLayerView, PolygonColor, PolygonFeature,
+    PolygonLayerView, PolylineChild, PolylineLayerView, PolylinePoint, PolylineSegment, TooltipEntry,
+};
 use crate::us_direct;
 
 const DEFAULT_ICON_COLOR: &str = "rgb(77, 162, 241)";
@@ -43,16 +48,16 @@ const DEFAULT_MIN_POINT_RADIUS: f64 = 2.0;
 const DEFAULT_MAX_POINT_RADIUS: f64 = 8.0;
 const DEFAULT_CHART_LINES_LIMIT: u64 = 100;
 /// `GEO_MAP_LAYERS_LEVEL` (`utils/constants.ts`): polygons below polylines below points.
-const GEO_Z_INDEX_POLYGON: i64 = 1;
-const GEO_Z_INDEX_POLYLINE: i64 = 2;
-const GEO_Z_INDEX_GEOPOINT: i64 = 3;
+pub(crate) const GEO_Z_INDEX_POLYGON: i64 = 1;
+pub(crate) const GEO_Z_INDEX_POLYLINE: i64 = 2;
+pub(crate) const GEO_Z_INDEX_GEOPOINT: i64 = 3;
 const DEFAULT_MAP_CENTER: [f64; 2] = [55.76, 37.64];
 const DEFAULT_MAP_ZOOM: f64 = 8.0;
 
 /// The `/api/run` payload of a geo chart. The caller (`pipeline::run_rust_geo`) wraps it in
 /// the same envelope as every other wizard chart.
 pub struct GeoAnswer {
-    pub data: Value,
+    pub data: GeoData,
     pub config: Value,
     pub library: Value,
     pub sources: Value,
@@ -176,8 +181,18 @@ pub async fn run(
         });
     }
     let latency_ms = fetch_started.elapsed().as_millis() as u64;
-    let (data, bounds) = build_data(&prepared, &fetched)
-        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+    // Typed fast path: the data member is streamed from the typed view straight into the
+    // envelope instead of building one `Value` per feature. Shapes outside the gate (see
+    // `build_data_view_typed`) fall back to the legacy `Value` builder, which stays the
+    // reference for the wire format.
+    let (data, bounds) = match build_data_view_typed(&prepared, &fetched) {
+        Some((view, bounds)) => (GeoData::View(view), bounds),
+        None => {
+            let (value, bounds) = build_data(&prepared, &fetched)
+                .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            (GeoData::Legacy(value), bounds)
+        }
+    };
     // The builders only borrow `body`; once they are done the same `Value` moves into the
     // envelope's `sources[].data` instead of being deep-cloned per fetched source.
     let mut sources = Map::with_capacity(fetched.len());
@@ -345,12 +360,12 @@ fn geo_config(config: &Value, params: &Value) -> Value {
 
 /// Union of every layer's bounds. A missing coordinate stays `null`, exactly like JS
 /// `[undefined, undefined]` serializes.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct Bounds {
-    left_lat: Option<f64>,
-    left_long: Option<f64>,
-    right_lat: Option<f64>,
-    right_long: Option<f64>,
+    pub(crate) left_lat: Option<f64>,
+    pub(crate) left_long: Option<f64>,
+    pub(crate) right_lat: Option<f64>,
+    pub(crate) right_long: Option<f64>,
 }
 
 impl Bounds {
@@ -733,12 +748,18 @@ fn number(value: f64) -> Value {
     }
 }
 
-fn value_text(value: &Value) -> String {
+/// Borrowing variant of [`value_text`] for map lookups / `format!` arguments that do not
+/// need an owned `String`.
+fn value_text_ref(value: &Value) -> std::borrow::Cow<'_, str> {
     match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "null".to_string(),
-        other => other.to_string(),
+        Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        Value::Null => std::borrow::Cow::Borrowed("null"),
+        other => std::borrow::Cow::Owned(other.to_string()),
     }
+}
+
+fn value_text(value: &Value) -> String {
+    value_text_ref(value).into_owned()
 }
 
 fn layer_alpha(layer: &Value) -> f64 {
@@ -1334,6 +1355,142 @@ fn color_title(color_item: &Value, data: &LayerData) -> String {
     data.title(guid, &fallback)
 }
 
+/// Add the gradient/dictionary colour options shared by the polygon and point layers.
+fn apply_color_options(options: &mut Map<String, Value>, scale: &ColorScale, title: &str) {
+    if scale.gradient {
+        options.extend(gradient_options(scale, title));
+    } else {
+        options.insert("mode".to_string(), json!("dictionary"));
+        options.insert("colorTitle".to_string(), json!(title));
+        options.insert(
+            "colorDictionary".to_string(),
+            Value::Object(
+                scale
+                    .dictionary
+                    .iter()
+                    .map(|(key, value)| (key.clone(), json!(value)))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+/// Layer-level `options` of a `geopolygon` layer. Shared by the legacy builder and the
+/// typed view builder so both serialize the same map.
+fn polygon_layer_options(
+    layer: &Value,
+    data: &LayerData,
+    color_item: Option<&Value>,
+    scale: Option<&ColorScale>,
+    alpha: f64,
+    legend_hidden: bool,
+) -> Map<String, Value> {
+    let mut options = polygon_options(layer, alpha, legend_hidden);
+    if let (Some(color_item), Some(scale)) = (color_item, scale) {
+        let title = color_title(color_item, data);
+        apply_color_options(&mut options, scale, &title);
+    }
+    options
+}
+
+/// Layer-level `options` of `geopoint` / `geopoint-with-cluster` (size, colours, cluster
+/// switches). Shared by the legacy builder and the typed view builder.
+#[allow(clippy::too_many_arguments)]
+fn point_layer_options(
+    layer: &Value,
+    data: &LayerData,
+    color_item: Option<&Value>,
+    scale: Option<&ColorScale>,
+    size_item: Option<&Value>,
+    size_min: Option<f64>,
+    size_max: Option<f64>,
+    alpha: f64,
+    clustered: bool,
+    legend_hidden: bool,
+) -> Map<String, Value> {
+    let mut options = base_options(layer, alpha, legend_hidden);
+    if let (Some(size_item), Some(min), Some(max)) = (size_item, size_min, size_max) {
+        options.insert("sizeMinValue".to_string(), number(min));
+        options.insert("sizeMaxValue".to_string(), number(max));
+        options.insert(
+            "sizeTitle".to_string(),
+            json!(data.title(field_guid(size_item), &field_title(size_item))),
+        );
+    }
+    if let (Some(color_item), Some(scale)) = (color_item, scale) {
+        let title = color_title(color_item, data);
+        apply_color_options(&mut options, scale, &title);
+    }
+    if clustered {
+        options.insert("clusterIconLayout".to_string(), json!("default#pieChart"));
+        options.insert("iconPieChartCoreRadius".to_string(), json!(15));
+        options.insert("iconPieChartRadius".to_string(), json!(20));
+        options.insert("iconPieChartStrokeWidth".to_string(), json!(1));
+        options.insert("hasBalloon".to_string(), json!(false));
+        options.insert("margin".to_string(), json!(20));
+    }
+    options
+}
+
+/// Layer-level `options` of a `heatmap` layer (radius, gradient, title). Shared by the
+/// legacy builder and the typed view builder.
+#[allow(clippy::too_many_arguments)]
+fn heatmap_layer_options(
+    layer: &Value,
+    data: &LayerData,
+    coordinates: &Value,
+    coordinate_guid: &str,
+    color_item: Option<&Value>,
+    scale: Option<&ColorScale>,
+    alpha: f64,
+    legend_hidden: bool,
+) -> Map<String, Value> {
+    let mut options = Map::new();
+    options.insert("radius".to_string(), json!(15));
+    options.insert("dissipating".to_string(), json!(false));
+    options.insert("opacity".to_string(), number(alpha));
+    let custom_palette = color_item.is_some();
+    let (gradient, intensity) = heatmap_gradient(color_item, scale, custom_palette);
+    options.insert("intensityOfMidpoint".to_string(), number(intensity));
+    options.insert("gradient".to_string(), gradient);
+    options.insert("isCustomPalette".to_string(), json!(custom_palette));
+    options.insert("showCustomLegend".to_string(), json!(true));
+    let title = data.title(coordinate_guid, &field_title(coordinates));
+    options.insert("colorTitle".to_string(), json!(title));
+    if let Some(id) = layer
+        .pointer("/layerSettings/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        options.insert("geoObjectId".to_string(), json!(id));
+    }
+    let name = layer
+        .pointer("/layerSettings/name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Layer 1");
+    options.insert("layerTitle".to_string(), json!(name));
+    if legend_hidden {
+        options.insert("showCustomLegend".to_string(), json!(false));
+    }
+    options
+}
+
+/// Layer-level `options` of a `polyline` layer. Shared by the legacy builder and the
+/// typed view builder.
+fn polyline_layer_options(layer: &Value, alpha: f64) -> Map<String, Value> {
+    let mut options = Map::new();
+    options.insert("opacity".to_string(), number(alpha));
+    if let Some(id) = layer
+        .pointer("/layerSettings/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        options.insert("geoObjectId".to_string(), json!(id));
+    }
+    options
+}
+
 fn feature_data(tooltips: &TooltipContext, row: &Value, color: Option<&str>) -> Vec<Value> {
     let entries = tooltips.entries(row);
     let mut data: Vec<Value> = entries
@@ -1428,26 +1585,7 @@ fn build_geopolygon(
             "type": "Feature",
         }));
     }
-    let mut options = polygon_options(layer, alpha, legend_hidden);
-    if let (Some(color_item), Some(scale)) = (color_item, scale) {
-        let title = color_title(color_item, data);
-        if scale.gradient {
-            options.extend(gradient_options(scale, &title));
-        } else {
-            options.insert("mode".to_string(), json!("dictionary"));
-            options.insert("colorTitle".to_string(), json!(title));
-            options.insert(
-                "colorDictionary".to_string(),
-                Value::Object(
-                    scale
-                        .dictionary
-                        .iter()
-                        .map(|(key, value)| (key.clone(), json!(value)))
-                        .collect(),
-                ),
-            );
-        }
-    }
+    let options = polygon_layer_options(layer, data, color_item, scale, alpha, legend_hidden);
     LayerOutput {
         value: json!({
             "polygonmap": {"polygons": {"type": "FeatureCollection", "features": features}},
@@ -1552,42 +1690,20 @@ fn build_geopoint(
             "columnIndex": column_index,
         }));
     }
-    let mut options = base_options(layer, alpha, legend_hidden);
-    if let (Some(size_item), Some(min), Some(max)) = (size_item, size_min, size_max) {
-        options.insert("sizeMinValue".to_string(), number(min));
-        options.insert("sizeMaxValue".to_string(), number(max));
-        options.insert(
-            "sizeTitle".to_string(),
-            json!(data.title(field_guid(size_item), &field_title(size_item))),
-        );
-    }
-    if let (Some(color_item), Some(scale)) = (color_item, scale) {
-        let title = color_title(color_item, data);
-        if scale.gradient {
-            options.extend(gradient_options(scale, &title));
-        } else {
-            options.insert("mode".to_string(), json!("dictionary"));
-            options.insert("colorTitle".to_string(), json!(title));
-            options.insert(
-                "colorDictionary".to_string(),
-                Value::Object(
-                    scale
-                        .dictionary
-                        .iter()
-                        .map(|(key, value)| (key.clone(), json!(value)))
-                        .collect(),
-                ),
-            );
-        }
-    }
+    let options = point_layer_options(
+        layer,
+        data,
+        color_item,
+        scale,
+        size_item,
+        size_min,
+        size_max,
+        alpha,
+        clustered,
+        legend_hidden,
+    );
     let _ = coordinates;
     if clustered {
-        options.insert("clusterIconLayout".to_string(), json!("default#pieChart"));
-        options.insert("iconPieChartCoreRadius".to_string(), json!(15));
-        options.insert("iconPieChartRadius".to_string(), json!(20));
-        options.insert("iconPieChartStrokeWidth".to_string(), json!(1));
-        options.insert("hasBalloon".to_string(), json!(false));
-        options.insert("margin".to_string(), json!(20));
         LayerOutput {
             value: json!({
                 "clusterer": children,
@@ -1710,34 +1826,16 @@ fn build_heatmap(
             "properties": {"weight": number(weight)},
         }));
     }
-    let mut options = Map::new();
-    options.insert("radius".to_string(), json!(15));
-    options.insert("dissipating".to_string(), json!(false));
-    options.insert("opacity".to_string(), number(alpha));
-    let custom_palette = color_item.is_some();
-    let (gradient, intensity) = heatmap_gradient(color_item, scale, custom_palette);
-    options.insert("intensityOfMidpoint".to_string(), number(intensity));
-    options.insert("gradient".to_string(), gradient);
-    options.insert("isCustomPalette".to_string(), json!(custom_palette));
-    options.insert("showCustomLegend".to_string(), json!(true));
-    let title = data.title(coordinate_guid, &field_title(coordinates));
-    options.insert("colorTitle".to_string(), json!(title));
-    if let Some(id) = layer
-        .pointer("/layerSettings/id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    {
-        options.insert("geoObjectId".to_string(), json!(id));
-    }
-    let name = layer
-        .pointer("/layerSettings/name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Layer 1");
-    options.insert("layerTitle".to_string(), json!(name));
-    if legend_hidden {
-        options.insert("showCustomLegend".to_string(), json!(false));
-    }
+    let options = heatmap_layer_options(
+        layer,
+        data,
+        coordinates,
+        coordinate_guid,
+        color_item,
+        scale,
+        alpha,
+        legend_hidden,
+    );
     LayerOutput {
         value: json!({
             "heatmap": points,
@@ -2033,15 +2131,7 @@ fn build_polyline(
             }
         }
     }
-    let mut options = Map::new();
-    options.insert("opacity".to_string(), number(alpha));
-    if let Some(id) = layer
-        .pointer("/layerSettings/id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    {
-        options.insert("geoObjectId".to_string(), json!(id));
-    }
+    let options = polyline_layer_options(layer, alpha);
     let mut value = Map::new();
     value.insert("collection".to_string(), json!({"children": children}));
     value.insert("options".to_string(), Value::Object(options));
@@ -2052,6 +2142,720 @@ fn build_polyline(
         value: Value::Object(value),
         bounds,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// typed geo view builder (fast path; `build_data` above is the reference and the fallback)
+// ---------------------------------------------------------------------------------------------
+
+/// Input shape outside the typed view's model. The whole layer declines the fast path
+/// (`build_data_view_typed` returns `None`) so the caller runs the legacy `Value` builder
+/// instead — a feature is never silently dropped or altered here.
+#[derive(Debug)]
+struct UnsupportedGeo;
+
+fn geo_typed_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        // The typed view is the default; `GEO_TYPED=0` is the escape hatch back to the
+        // legacy `Value` builder (also used for A/B measurements).
+        std::env::var("GEO_TYPED")
+            .map(|value| !matches!(value.trim(), "0" | "false" | "off"))
+            .unwrap_or(true)
+    })
+}
+
+/// The typed counterpart of [`parse_coordinates`]: a JSON string cell parsed directly
+/// into [`GeoCoord`] (no intermediate `Value` tree). Non-string coordinate cells that
+/// the legacy parser accepts (`Value::Array`) and JSON arrays with object leaves are
+/// outside the typed model: `Err(UnsupportedGeo)` declines the fast path for the whole
+/// answer instead of changing which feature is emitted.
+fn typed_coordinates(raw: &Value) -> Result<Option<GeoCoord>, UnsupportedGeo> {
+    match raw {
+        Value::String(text) => match serde_json::from_str::<GeoCoord>(text) {
+            Ok(GeoCoord::Array(items)) => Ok(Some(GeoCoord::Array(items))),
+            Ok(_) => Ok(None),
+            Err(_) => {
+                // A valid JSON array whose leaves include objects: legacy parses it as a
+                // `Value` array and keeps the feature; the typed model declines it.
+                if matches!(serde_json::from_str::<Value>(text), Ok(Value::Array(_))) {
+                    Err(UnsupportedGeo)
+                } else {
+                    // Invalid JSON / non-array JSON: legacy skips the row the same way.
+                    Ok(None)
+                }
+            }
+        },
+        Value::Array(_) => Err(UnsupportedGeo),
+        _ => Ok(None),
+    }
+}
+
+fn bounds_view(bounds: &Bounds) -> GeoBoundsView {
+    GeoBoundsView {
+        left_lat: bounds.left_lat,
+        left_long: bounds.left_long,
+        right_lat: bounds.right_lat,
+        right_long: bounds.right_long,
+    }
+}
+
+fn text_entry(text: String) -> TooltipEntry {
+    TooltipEntry {
+        color: None,
+        text,
+        color_first: false,
+    }
+}
+
+/// `getFlattenCoordinates` (`acc.concat(val)`) over the typed coordinates: one level down,
+/// feeding `Bounds::add` with every coordinate pair.
+fn add_polygon_bounds(bounds: &mut Bounds, polygon: &GeoCoord) {
+    let GeoCoord::Array(items) = polygon else {
+        return;
+    };
+    for item in items {
+        match item {
+            GeoCoord::Array(inner) => {
+                for point in inner {
+                    if let Some(pair) = point.pair() {
+                        bounds.add(&pair);
+                    }
+                }
+            }
+            other => {
+                if let Some(pair) = other.pair() {
+                    bounds.add(&pair);
+                }
+            }
+        }
+    }
+}
+
+/// The typed counterpart of [`TooltipContext::entries`]: one owned entry per tooltip
+/// field, `None` for a null cell (serialized as JSON `null` by the `Option`).
+fn typed_tooltip_entries(tooltips: &TooltipContext, row: &Value) -> Vec<Option<TooltipEntry>> {
+    tooltips
+        .fields
+        .iter()
+        .map(|field| {
+            let guid = field_guid(field);
+            let cell = tooltips.data.cell(row, guid);
+            if is_null_cell(cell) {
+                return None;
+            }
+            let text = value_text(cell);
+            let title = if tooltips.title_mode {
+                field_title(field)
+            } else {
+                String::new()
+            };
+            let text = if title.is_empty() {
+                text
+            } else {
+                format!("{title}: {text}")
+            };
+            Some(TooltipEntry {
+                color: None,
+                text,
+                color_first: false,
+            })
+        })
+        .collect()
+}
+
+/// The typed counterpart of [`feature_data`]: tooltip entries, the colour added to the
+/// first entry, then trailing nulls trimmed (the legacy `Value` array does the same).
+fn typed_feature_data(
+    tooltips: &TooltipContext,
+    row: &Value,
+    color: Option<&str>,
+) -> Vec<Option<TooltipEntry>> {
+    let mut data = typed_tooltip_entries(tooltips, row);
+    if let Some(color) = color {
+        if let Some(first) = data.first_mut().and_then(Option::as_mut) {
+            first.color = Some(color.to_string());
+        }
+    }
+    while data.last().is_some_and(Option::is_none) {
+        data.pop();
+    }
+    data
+}
+
+/// Build the typed geo `data` view. `None` is the gate result: the input has a shape the
+/// view does not model (or `GEO_TYPED=0`), so the caller uses the legacy [`build_data`].
+/// The legacy builder also owns the error path: an unknown layer type or a missing fetch
+/// makes the typed builder decline and the legacy call reports the exact error.
+fn build_data_view_typed(
+    prepared: &GraphPrepared,
+    fetched: &[GraphFetched],
+) -> Option<(GeoDataView, Bounds)> {
+    if !geo_typed_enabled() {
+        return None;
+    }
+    let config = &prepared.config;
+    let empty_visualization = Value::Object(Map::new());
+    let visualization = config.get("visualization").unwrap_or(&empty_visualization);
+    let layers = array(visualization, "layers");
+    let layered = !layers.is_empty();
+    let layer_values: Vec<&Value> = if layered {
+        layers.iter().collect()
+    } else {
+        vec![visualization]
+    };
+    let default_palette = "default20";
+    let mut views = Vec::with_capacity(layer_values.len());
+    let mut bounds = Bounds::default();
+    for (index, layer) in layer_values.into_iter().enumerate() {
+        let fetched_layer = fetched.get(index)?;
+        let data = LayerData::new(&fetched_layer.body);
+        let layer_id = if layered {
+            layer_type(layer)
+        } else {
+            geo_visualization_id(visualization)
+        };
+        let (view, layer_bounds) =
+            build_layer_view(config, layer, &data, &layer_id, default_palette).ok()?;
+        bounds.merge(layer_bounds);
+        views.push(view);
+    }
+    Some((GeoDataView { layers: views }, bounds))
+}
+
+fn build_layer_view(
+    config: &Value,
+    layer: &Value,
+    data: &LayerData,
+    layer_id: &str,
+    default_palette: &str,
+) -> Result<(GeoLayerView, Bounds), UnsupportedGeo> {
+    let shared_common = common(config, layer);
+    let colors = array(shared_common, "colors");
+    let color_item = colors.first();
+    let colors_config = shared_common.get("colorsConfig").unwrap_or(&Value::Null);
+    let scale =
+        color_item.map(|item| build_color_scale(data, item, colors_config, default_palette));
+    let coordinates = coordinates_item(layer, layer_id).ok_or(UnsupportedGeo)?;
+    let coordinate_guid = field_guid(coordinates);
+    let legend_hidden = config
+        .pointer("/extraSettings/legendMode")
+        .and_then(Value::as_str)
+        == Some("hide");
+    let tooltips = TooltipContext::new(shared_common, data);
+    let alpha = layer_alpha(layer);
+    match layer_id {
+        "geopolygon" => build_geopolygon_view(
+            layer,
+            shared_common,
+            data,
+            coordinates,
+            coordinate_guid,
+            color_item,
+            scale.as_ref(),
+            &tooltips,
+            alpha,
+            legend_hidden,
+        ),
+        "geopoint" | "geopoint-with-cluster" => build_geopoint_view(
+            layer,
+            shared_common,
+            data,
+            coordinates,
+            coordinate_guid,
+            color_item,
+            scale.as_ref(),
+            &tooltips,
+            alpha,
+            layer_id == "geopoint-with-cluster",
+            legend_hidden,
+        ),
+        "heatmap" => build_heatmap_view(
+            layer,
+            data,
+            coordinates,
+            coordinate_guid,
+            color_item,
+            scale.as_ref(),
+            alpha,
+            legend_hidden,
+        ),
+        "polyline" => build_polyline_view(
+            config,
+            layer,
+            shared_common,
+            data,
+            coordinate_guid,
+            alpha,
+            default_palette,
+        ),
+        _ => Err(UnsupportedGeo),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_geopolygon_view(
+    layer: &Value,
+    common: &Value,
+    data: &LayerData,
+    coordinates: &Value,
+    coordinate_guid: &str,
+    color_item: Option<&Value>,
+    scale: Option<&ColorScale>,
+    tooltips: &TooltipContext,
+    alpha: f64,
+    legend_hidden: bool,
+) -> Result<(GeoLayerView, Bounds), UnsupportedGeo> {
+    let column_index = data.index(coordinate_guid).unwrap_or(0);
+    let colors_config = common.get("colorsConfig").unwrap_or(&Value::Null);
+    let borders_hidden =
+        colors_config.get("polygonBorders").and_then(Value::as_str) == Some("hide");
+    let mut bounds = Bounds::default();
+    let mut features = Vec::new();
+    for row in data.rows {
+        let raw = data.cell(row, coordinate_guid);
+        if is_null_cell(raw) {
+            continue;
+        }
+        let Some(polygon) = typed_coordinates(raw)? else {
+            continue;
+        };
+        add_polygon_bounds(&mut bounds, &polygon);
+        let color = color_item.and_then(|item| {
+            let cell = data.cell(row, field_guid(item));
+            if is_null_cell(cell) {
+                return None;
+            }
+            let key = value_text_ref(cell);
+            scale.and_then(|scale| {
+                scale.by_value.get(key.as_ref()).map(|(color, index)| PolygonColor {
+                    color: color.clone(),
+                    index: *index,
+                })
+            })
+        });
+        let data_entries = typed_feature_data(
+            tooltips,
+            row,
+            color.as_ref().map(|color| color.color.as_str()),
+        );
+        features.push(PolygonFeature {
+            column_index,
+            coordinates: polygon,
+            color,
+            borders_hidden,
+            data: data_entries,
+        });
+    }
+    let options = polygon_layer_options(layer, data, color_item, scale, alpha, legend_hidden);
+    let _ = coordinates;
+    let view = PolygonLayerView {
+        bounds: bounds_view(&bounds),
+        options,
+        features,
+    };
+    Ok((GeoLayerView::Polygon(view), bounds))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_geopoint_view(
+    layer: &Value,
+    common: &Value,
+    data: &LayerData,
+    coordinates: &Value,
+    coordinate_guid: &str,
+    color_item: Option<&Value>,
+    scale: Option<&ColorScale>,
+    tooltips: &TooltipContext,
+    alpha: f64,
+    clustered: bool,
+    legend_hidden: bool,
+) -> Result<(GeoLayerView, Bounds), UnsupportedGeo> {
+    let size_item = first_item(layer, "size");
+    let size_guid = size_item.map(field_guid).unwrap_or("");
+    let mut size_min: Option<f64> = None;
+    let mut size_max: Option<f64> = None;
+    if size_item.is_some() {
+        for row in data.rows {
+            let cell = data.cell(row, size_guid);
+            if is_null_cell(cell) {
+                continue;
+            }
+            let Ok(value) = value_text(cell).parse::<f64>() else {
+                continue;
+            };
+            extreme(&mut size_min, &mut size_max, value);
+        }
+    }
+    let label_item = first_field(common, "labels");
+    let empty_config = Value::Object(Map::new());
+    let geopoints_config = common.get("geopointsConfig").unwrap_or(&empty_config);
+    let column_index = data.index(coordinate_guid).unwrap_or(0);
+    let mut bounds = Bounds::default();
+    let mut children = Vec::new();
+    for row in data.rows {
+        let raw = data.cell(row, coordinate_guid);
+        if is_null_cell(raw) {
+            continue;
+        }
+        let Some(point) = typed_coordinates(raw)? else {
+            continue;
+        };
+        let Some(pair) = point.pair() else {
+            continue;
+        };
+        bounds.add(&pair);
+        let mut radius = DEFAULT_POINT_RADIUS;
+        if size_item.is_some() {
+            if let (Some(min), Some(max)) = (size_min, size_max) {
+                if let Ok(value) = value_text(data.cell(row, size_guid)).parse::<f64>() {
+                    radius = point_radius(value, min, max, geopoints_config);
+                }
+            }
+        }
+        let mut properties = GeoPointProperties {
+            data: Vec::new(),
+            label: None,
+            radius,
+        };
+        if let Some(label) = label_item {
+            let cell = data.cell(row, field_guid(label));
+            if !is_null_cell(cell) {
+                properties.label = Some(value_text(cell));
+            }
+        }
+        let color = color_item.and_then(|item| {
+            let cell = data.cell(row, field_guid(item));
+            if is_null_cell(cell) {
+                return None;
+            }
+            let key = value_text_ref(cell);
+            scale.and_then(|scale| {
+                scale
+                    .by_value
+                    .get(key.as_ref())
+                    .map(|(color, _)| color.clone())
+            })
+        });
+        properties.data = typed_feature_data(tooltips, row, color.as_deref());
+        children.push(GeoPointChild {
+            column_index,
+            coordinates: point,
+            properties,
+            icon_color: color.unwrap_or_else(|| DEFAULT_ICON_COLOR.to_string()),
+        });
+    }
+    let options = point_layer_options(
+        layer,
+        data,
+        color_item,
+        scale,
+        size_item,
+        size_min,
+        size_max,
+        alpha,
+        clustered,
+        legend_hidden,
+    );
+    let _ = coordinates;
+    let layer_bounds = bounds_view(&bounds);
+    let view = if clustered {
+        GeoLayerView::Cluster(ClusterLayerView {
+            bounds: layer_bounds,
+            options,
+            children,
+        })
+    } else {
+        GeoLayerView::Point(PointLayerView {
+            bounds: layer_bounds,
+            options,
+            children,
+        })
+    };
+    Ok((view, bounds))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_heatmap_view(
+    layer: &Value,
+    data: &LayerData,
+    coordinates: &Value,
+    coordinate_guid: &str,
+    color_item: Option<&Value>,
+    scale: Option<&ColorScale>,
+    alpha: f64,
+    legend_hidden: bool,
+) -> Result<(GeoLayerView, Bounds), UnsupportedGeo> {
+    let color_guid = color_item.map(field_guid).unwrap_or("");
+    let mut min: Option<f64> = None;
+    let mut max: Option<f64> = None;
+    if color_item.is_some() {
+        for row in data.rows {
+            let cell = data.cell(row, color_guid);
+            if is_null_cell(cell) {
+                continue;
+            }
+            if let Ok(value) = value_text(cell).parse::<f64>() {
+                extreme(&mut min, &mut max, value);
+            }
+        }
+    }
+    let step = match (min, max) {
+        (Some(min), Some(max)) => Some((max - min) / 10.0),
+        _ => None,
+    };
+    let mut bounds = Bounds::default();
+    let mut points = Vec::new();
+    for row in data.rows {
+        let raw = data.cell(row, coordinate_guid);
+        if is_null_cell(raw) {
+            continue;
+        }
+        let Some(point) = typed_coordinates(raw)? else {
+            continue;
+        };
+        let Some(pair) = point.pair() else {
+            continue;
+        };
+        bounds.add(&pair);
+        let mut weight = 5.0;
+        if let (Some(color_item), Some(step), Some(min)) = (color_item, step, min) {
+            let cell = data.cell(row, field_guid(color_item));
+            if !is_null_cell(cell) {
+                if let Ok(value) = value_text(cell).parse::<f64>() {
+                    if step != 0.0 {
+                        let calculated = ((value - min) / step).ceil();
+                        weight = if calculated != 0.0 { calculated } else { 1.0 };
+                    }
+                }
+            }
+        }
+        points.push(HeatmapPoint {
+            coordinates: point,
+            weight,
+        });
+    }
+    let options = heatmap_layer_options(
+        layer,
+        data,
+        coordinates,
+        coordinate_guid,
+        color_item,
+        scale,
+        alpha,
+        legend_hidden,
+    );
+    let view = HeatmapLayerView {
+        bounds: bounds_view(&bounds),
+        options,
+        points,
+    };
+    Ok((GeoLayerView::Heatmap(view), bounds))
+}
+
+fn build_polyline_view(
+    config: &Value,
+    layer: &Value,
+    common: &Value,
+    data: &LayerData,
+    coordinate_guid: &str,
+    alpha: f64,
+    default_palette: &str,
+) -> Result<(GeoLayerView, Bounds), UnsupportedGeo> {
+    let grouping = placeholder_items(layer, "grouping");
+    let measures = placeholder_items(layer, "measures");
+    let show_points = placeholder(layer, "polyline")
+        .and_then(|placeholder| placeholder.get("settings"))
+        .and_then(|settings| settings.get("polylinePoints"))
+        .and_then(Value::as_str)
+        == Some("on");
+    let color_field = array(common, "colors").first();
+    let color_scale = color_field.map(|field| {
+        build_color_scale(
+            data,
+            field,
+            common.get("colorsConfig").unwrap_or(&Value::Null),
+            default_palette,
+        )
+    });
+    let sort_field = array(common, "sort").first();
+    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    let mut bounds = Bounds::default();
+    for row in data.rows {
+        let raw = data.cell(row, coordinate_guid);
+        if is_null_cell(raw) {
+            continue;
+        }
+        let Some(point) = typed_coordinates(raw)? else {
+            continue;
+        };
+        let Some(pair) = point.pair() else {
+            continue;
+        };
+        bounds.add(&pair);
+        let group = grouping
+            .iter()
+            .map(|field| {
+                format!(
+                    "{}: {}",
+                    polyline_field_title(field, data),
+                    value_text_ref(data.cell(row, field_guid(field)))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let group = if group.is_empty() {
+            "DEFAULT_GROUP".to_string()
+        } else {
+            group
+        };
+        let position = match group_index.get(&group) {
+            Some(position) => *position,
+            None => {
+                let position = groups.len();
+                group_index.insert(group.clone(), position);
+                groups.push((group, Vec::new()));
+                position
+            }
+        };
+        groups[position].1.push(row);
+    }
+
+    let color_of = |row: &Value| -> Option<String> {
+        let field = color_field?;
+        let scale = color_scale.as_ref()?;
+        let value = value_text_ref(data.cell(row, field_guid(field)));
+        scale
+            .by_value
+            .get(value.as_ref())
+            .map(|(color, _)| color.clone())
+    };
+    let color_text = |row: &Value| -> Option<String> {
+        let field = color_field?;
+        Some(format!(
+            "{}: {}",
+            polyline_field_title(field, data),
+            value_text_ref(data.cell(row, field_guid(field)))
+        ))
+    };
+    let sort_text = |row: &Value| -> Option<String> {
+        let field = sort_field?;
+        let value = data.cell(row, field_guid(field));
+        Some(if is_date_field(field) {
+            crate::gravity_donut::format_date(
+                value,
+                field.get("data_type").and_then(Value::as_str).unwrap_or(""),
+                field.get("format").and_then(Value::as_str).unwrap_or(""),
+            )
+        } else {
+            value_text(value)
+        })
+    };
+    let measure_values = |row: &Value| -> Vec<String> {
+        measures
+            .iter()
+            .map(|measure| value_text(data.cell(row, field_guid(measure))))
+            .collect()
+    };
+    let measure_text = |row: &Value| -> Vec<String> {
+        measures
+            .iter()
+            .map(|measure| {
+                format!(
+                    "{}: {}",
+                    polyline_field_title(measure, data),
+                    value_text_ref(data.cell(row, field_guid(measure)))
+                )
+            })
+            .collect()
+    };
+
+    let mut children = Vec::new();
+    for (group, rows) in &groups {
+        let mut points: Vec<([f64; 2], &Value)> = Vec::new();
+        for &row in rows {
+            let raw = data.cell(row, coordinate_guid);
+            let Some(point) = typed_coordinates(raw)? else {
+                continue;
+            };
+            let Some(pair) = point.pair() else {
+                continue;
+            };
+            points.push((pair, row));
+        }
+        for window in points.windows(2) {
+            let (previous, previous_row) = window[0];
+            let (current, _) = window[1];
+            let color = color_of(previous_row);
+            let mut tooltip = Vec::new();
+            if group != "DEFAULT_GROUP" {
+                tooltip.push(text_entry(format!("Линия: {group}")));
+            }
+            tooltip.push(text_entry(format!(
+                "Отрезок: {} → {}",
+                coordinate_text(&previous),
+                coordinate_text(&current)
+            )));
+            if let (Some(previous_sort), Some(current_sort)) =
+                (sort_text(previous_row), sort_text(window[1].1))
+            {
+                tooltip.push(text_entry(format!(
+                    "Порядок: {previous_sort} → {current_sort}"
+                )));
+            }
+            if let Some(text) = color_text(previous_row) {
+                tooltip.push(TooltipEntry {
+                    color: color.clone(),
+                    text: format!("Цвет: {text}"),
+                    color_first: true,
+                });
+            }
+            let previous_measures = measure_values(previous_row);
+            let current_measures = measure_values(window[1].1);
+            for (index, measure) in measures.iter().enumerate() {
+                let previous_value = previous_measures.get(index).cloned().unwrap_or_default();
+                let current_value = current_measures.get(index).cloned().unwrap_or_default();
+                tooltip.push(text_entry(format!(
+                    "{}: {previous_value} → {current_value}",
+                    polyline_field_title(measure, data)
+                )));
+            }
+            children.push(PolylineChild::Segment(PolylineSegment {
+                coordinates: [previous, current],
+                data: tooltip,
+                stroke_color: color,
+            }));
+        }
+        if show_points {
+            for (pair, row) in &points {
+                let mut tooltip = vec![text_entry(format!("Точка: {}", coordinate_text(pair)))];
+                if group != "DEFAULT_GROUP" {
+                    tooltip.push(text_entry(format!("Линия: {group}")));
+                }
+                if let Some(text) = color_text(row) {
+                    tooltip.push(TooltipEntry {
+                        color: color_of(row),
+                        text: format!("Цвет: {text}"),
+                        color_first: true,
+                    });
+                }
+                tooltip.extend(measure_text(row).into_iter().map(text_entry));
+                children.push(PolylineChild::Point(PolylinePoint {
+                    coordinates: *pair,
+                    data: tooltip,
+                    icon_color: color_of(row),
+                }));
+            }
+        }
+    }
+    let options = polyline_layer_options(layer, alpha);
+    let view = PolylineLayerView {
+        bounds: bounds_enabled(config).then(|| bounds_view(&bounds)),
+        options,
+        children,
+    };
+    Ok((GeoLayerView::Polyline(view), bounds))
 }
 
 #[cfg(test)]
@@ -2131,6 +2935,26 @@ mod tests {
         })
     }
 
+    /// Differential parity contract: the typed view must be the same JSON as the legacy
+    /// `Value` builder — as a `serde_json::Value` and byte for byte (key order included) —
+    /// and the union bounds must be equal. `build_data_view_typed` must not decline the
+    /// fixture: a `None` here means the fixture silently fell back to legacy.
+    fn assert_typed_geo_matches(prepared: &GraphPrepared, fetched: &[GraphFetched]) {
+        let (legacy, legacy_bounds) = build_data(prepared, fetched).expect("legacy geo data");
+        let (view, typed_bounds) =
+            build_data_view_typed(prepared, fetched).expect("typed geo view declined the fixture");
+        let typed = serde_json::to_value(&view).expect("typed geo value");
+        assert_eq!(typed, legacy, "typed geo view and legacy Value tree differ");
+        let typed_bytes = serde_json::to_vec(&view).expect("typed geo bytes");
+        let legacy_bytes = serde_json::to_vec(&legacy).expect("legacy geo bytes");
+        assert_eq!(
+            typed_bytes, legacy_bytes,
+            "typed geo wire bytes and legacy bytes differ"
+        );
+        assert_eq!(typed_bounds, legacy_bounds, "typed and legacy bounds differ");
+        assert_eq!(typed_bounds.as_value(), legacy_bounds.as_value());
+    }
+
     #[test]
     fn polygons_keep_coordinates_and_gradient_options() {
         let polygon = "[[[32.0, 34.0], [32.1, 34.1], [32.0, 34.0]]]";
@@ -2154,7 +2978,8 @@ mod tests {
                 vec![json!(polygon), json!(0.8)],
             ],
         );
-        let (data, bounds) = build_data(&prepared(config), &fetched(body)).expect("geo data");
+        let (data, bounds) =
+            build_data(&prepared(config.clone()), &fetched(body.clone())).expect("geo data");
         let layer = &data[0];
         let features = layer
             .pointer("/polygonmap/polygons/features")
@@ -2172,6 +2997,7 @@ mod tests {
         assert_eq!(layer["options"]["gradientData"]["id"], "orange-gray-blue");
         assert_eq!(bounds.left_lat, Some(32.0));
         assert_eq!(bounds.right_long, Some(34.1));
+        assert_typed_geo_matches(&prepared(config), &fetched(body));
     }
 
     #[test]
@@ -2191,7 +3017,8 @@ mod tests {
                 vec![json!("[32.2, 34.9]"), json!(20)],
             ],
         );
-        let (data, _) = build_data(&prepared(config), &fetched(body)).expect("geo data");
+        let (data, _) =
+            build_data(&prepared(config.clone()), &fetched(body.clone())).expect("geo data");
         let layer = &data[0];
         let clusterer = layer["clusterer"].as_array().unwrap();
         assert_eq!(clusterer.len(), 2);
@@ -2202,6 +3029,7 @@ mod tests {
         );
         assert_eq!(layer["options"]["iconPieChartRadius"], 20);
         assert_eq!(layer["options"]["zIndex"], Value::Null);
+        assert_typed_geo_matches(&prepared(config), &fetched(body));
     }
 
     #[test]
@@ -2214,7 +3042,8 @@ mod tests {
             &[("heat", "Points", "geopoint")],
             &[vec![json!("[32.0, 34.0]")], vec![json!("[32.1, 34.1]")]],
         );
-        let (data, _) = build_data(&prepared(config), &fetched(body)).expect("geo data");
+        let (data, _) =
+            build_data(&prepared(config.clone()), &fetched(body.clone())).expect("geo data");
         let layer = &data[0];
         assert_eq!(layer["heatmap"].as_array().unwrap().len(), 2);
         assert_eq!(layer["heatmap"][0]["properties"]["weight"], 5);
@@ -2223,6 +3052,7 @@ mod tests {
             layer["options"]["gradient"]["0.1"],
             "rgba(128, 255, 0, 0.7)"
         );
+        assert_typed_geo_matches(&prepared(config), &fetched(body));
     }
 
     #[test]
@@ -2257,7 +3087,8 @@ mod tests {
                 vec![json!("[34.0, 36.0]"), json!("A"), json!(9), json!("A"), json!("2020-02-03")],
             ],
         );
-        let (data, _) = build_data(&prepared(config), &fetched(body)).expect("polyline data");
+        let (data, _) =
+            build_data(&prepared(config.clone()), &fetched(body.clone())).expect("polyline data");
         let children = data
             .pointer("/0/collection/children")
             .and_then(Value::as_array)
@@ -2289,6 +3120,7 @@ mod tests {
             point["feature"]["properties"]["data"][0]["text"],
             "Точка: 32,34"
         );
+        assert_typed_geo_matches(&prepared(config), &fetched(body));
     }
 
     #[test]
@@ -2301,10 +3133,410 @@ mod tests {
             &[("poly", "Polygon", "geopolygon")],
             &[vec![json!("Afeka")]],
         );
-        let (data, bounds) = build_data(&prepared(config), &fetched(body)).expect("geo data");
+        let (data, bounds) =
+            build_data(&prepared(config.clone()), &fetched(body.clone())).expect("geo data");
         assert_eq!(data[0]["polygonmap"]["polygons"]["features"], json!([]));
         assert_eq!(data[0]["bounds"], json!([null, null]));
         assert_eq!(bounds.left_lat, None);
+        assert_typed_geo_matches(&prepared(config), &fetched(body));
+    }
+
+    #[test]
+    fn typed_polygons_match_legacy_with_tooltips_dictionary_colours_and_hidden_borders() {
+        let polygon = "[[[37.5,55.7],[37.6,55.8],[37.7,55.7],[37.5,55.7]]]";
+        let mut config = test_config(
+            "geopolygon",
+            Some(json!({"guid": "zone", "title": "Zone", "data_type": "string", "type": "DIMENSION"})),
+        );
+        {
+            let layer = &mut config["visualization"]["layers"][0];
+            layer["placeholders"] = json!([{
+                "id": "geopolygon",
+                "items": [{"guid": "poly", "title": "Polygon", "data_type": "geopolygon"}],
+            }]);
+            layer["commonPlaceholders"]["colorsConfig"] = json!({"polygonBorders": "hide"});
+            layer["commonPlaceholders"]["tooltips"] = json!([
+                {"guid": "name", "title": "Name", "data_type": "string"},
+                {"guid": "pop", "title": "Population", "data_type": "integer"},
+            ]);
+            layer["commonPlaceholders"]["tooltipConfig"] = json!({"fieldTitle": "on"});
+        }
+        let body = response(
+            &[
+                ("poly", "Polygon", "geopolygon"),
+                ("zone", "Zone", "string"),
+                ("name", "Name", "string"),
+                ("pop", "Population", "integer"),
+            ],
+            &[
+                vec![json!(polygon), json!("north"), json!("Москва"), json!(13_000_000)],
+                vec![json!(polygon), json!("south"), json!("Тверь"), Value::Null],
+                vec![json!("not json"), json!("north"), json!("bad"), json!(1)],
+                vec![Value::Null, json!("north"), json!("skip"), json!(2)],
+                vec![json!(polygon), Value::Null, json!("Москва"), json!(99)],
+            ],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        assert_typed_geo_matches(&prepared, &fetched);
+        let (view, _) = build_data_view_typed(&prepared, &fetched).expect("typed polygons");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        let features = typed
+            .pointer("/0/polygonmap/polygons/features")
+            .and_then(Value::as_array)
+            .expect("features");
+        assert_eq!(features.len(), 3, "invalid/null geometry rows are skipped like legacy");
+        assert_eq!(features[0]["options"]["strokeWidth"], json!(0));
+        assert!(features[0]["properties"]["data"][0]["color"].is_string());
+        assert_eq!(
+            features[1]["properties"]["data"].as_array().map(Vec::len),
+            Some(1),
+            "the trailing null tooltip entry is trimmed like legacy"
+        );
+        assert!(features[1]["properties"]["data"][0]["color"].is_string());
+        assert!(
+            features[2]["properties"]["data"][0].get("color").is_none(),
+            "a feature without a colour gets no tooltip color entry"
+        );
+        assert!(features[2]["properties"].get("colorIndex").is_none());
+    }
+
+    #[test]
+    fn typed_geopoints_match_legacy_with_size_labels_tooltips_and_colour() {
+        let mut config = test_config(
+            "geopoint",
+            Some(json!({"guid": "price", "title": "Price", "data_type": "float", "type": "MEASURE"})),
+        );
+        {
+            let layer = &mut config["visualization"]["layers"][0];
+            layer["placeholders"] = json!([
+                {"id": "geopoint", "items": [{"guid": "point", "title": "Points", "data_type": "geopoint"}]},
+                {"id": "size", "items": [{"guid": "size", "title": "Clients", "data_type": "integer", "type": "MEASURE"}]},
+            ]);
+            layer["commonPlaceholders"]["labels"] =
+                json!([{"guid": "label", "title": "Label", "data_type": "string"}]);
+            layer["commonPlaceholders"]["tooltips"] = json!([
+                {"guid": "label", "title": "Label", "data_type": "string"},
+                {"guid": "price", "title": "Price", "data_type": "float"},
+            ]);
+        }
+        let body = response(
+            &[
+                ("point", "Points", "geopoint"),
+                ("size", "Clients", "integer"),
+                ("label", "Label", "string"),
+                ("price", "Price", "float"),
+            ],
+            &[
+                vec![json!("[37.6173, 55.7558]"), json!(10), json!("Москва"), json!(1.5)],
+                vec![json!("[37.6, 55.7]"), json!(20), json!("Центр"), json!(2.5)],
+                vec![json!("not a coordinate"), json!(30), json!("skip"), json!(3.5)],
+                vec![json!("[37.1]"), json!(40), json!("skip pair"), json!(4.5)],
+                vec![json!("[37.8, 55.9]"), Value::Null, Value::Null, Value::Null],
+            ],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        assert_typed_geo_matches(&prepared, &fetched);
+        let (view, _) = build_data_view_typed(&prepared, &fetched).expect("typed points");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        let children = typed
+            .pointer("/0/collection/children")
+            .and_then(Value::as_array)
+            .expect("children");
+        assert_eq!(children.len(), 3);
+        assert_eq!(
+            children[0]["feature"]["geometry"]["coordinates"],
+            json!([37.6173, 55.7558])
+        );
+        assert_eq!(children[0]["feature"]["properties"]["label"], json!("Москва"));
+        assert_eq!(children[2]["options"]["iconColor"], json!("rgb(77, 162, 241)"));
+        assert_eq!(children[2]["feature"]["properties"]["radius"], json!(2));
+        assert_eq!(typed[0]["options"]["sizeMinValue"], json!(10));
+        assert_eq!(typed[0]["options"]["mode"], json!("gradient"));
+    }
+
+    #[test]
+    fn typed_cluster_matches_legacy_with_colour_dictionary() {
+        let mut config = test_config(
+            "geopoint-with-cluster",
+            Some(json!({"guid": "kind", "title": "Kind", "data_type": "string", "type": "DIMENSION"})),
+        );
+        config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "geopoint", "items": [{"guid": "point", "title": "Points", "data_type": "geopoint"}]},
+            {"id": "size", "items": [{"guid": "size", "title": "Clients", "data_type": "integer", "type": "MEASURE"}]},
+        ]);
+        config["visualization"]["layers"][0]["commonPlaceholders"]["tooltips"] = json!([
+            {"guid": "kind", "title": "Kind", "data_type": "string"}
+        ]);
+        let body = response(
+            &[
+                ("point", "Points", "geopoint"),
+                ("size", "Clients", "integer"),
+                ("kind", "Kind", "string"),
+            ],
+            &[
+                vec![json!("[32.1, 34.8]"), json!(10), json!("shop")],
+                vec![json!("[32.2, 34.9]"), json!(20), json!("cafe")],
+                vec![json!("[32.3, 35.0]"), json!(30), json!("shop")],
+            ],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        assert_typed_geo_matches(&prepared, &fetched);
+        let (view, _) = build_data_view_typed(&prepared, &fetched).expect("typed cluster");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        let clusterer = typed[0]["clusterer"].as_array().expect("clusterer");
+        assert_eq!(clusterer.len(), 3);
+        assert!(clusterer[0]["options"]["iconColor"].is_string());
+        assert_eq!(typed[0]["options"]["mode"], json!("dictionary"));
+        assert_eq!(typed[0]["options"]["iconPieChartRadius"], json!(20));
+    }
+
+    #[test]
+    fn typed_heatmap_matches_legacy_with_colour_weights_and_hidden_legend() {
+        let mut config = test_config(
+            "heatmap",
+            Some(json!({"guid": "traffic", "title": "Traffic", "data_type": "float", "type": "MEASURE"})),
+        );
+        config["extraSettings"]["legendMode"] = json!("hide");
+        config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "heatmap", "items": [{"guid": "heat", "title": "Points", "data_type": "geopoint"}]},
+        ]);
+        let body = response(
+            &[("heat", "Points", "geopoint"), ("traffic", "Traffic", "float")],
+            &[
+                vec![json!("[37.5, 55.7]"), json!(0)],
+                vec![json!("[37.6, 55.8]"), json!(1.5)],
+                vec![json!("[37.7, 55.9]"), json!(4)],
+                vec![json!("[37.8, 56.0]"), json!(10)],
+                vec![json!("[37.9, 56.1]"), Value::Null],
+                vec![json!("bad"), json!(2)],
+            ],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        assert_typed_geo_matches(&prepared, &fetched);
+        let (view, _) = build_data_view_typed(&prepared, &fetched).expect("typed heatmap");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        let weights: Vec<&Value> = typed[0]["heatmap"]
+            .as_array()
+            .expect("heatmap")
+            .iter()
+            .map(|point| &point["properties"]["weight"])
+            .collect();
+        // `extreme` (legacy parity) resets a known 0.0 bound on the next value, so the
+        // legacy range starts at 1.5 (not 0) and the first weight is negative.
+        assert_eq!(
+            weights,
+            vec![&json!(-1), &json!(1), &json!(3), &json!(10), &json!(5)]
+        );
+        assert_eq!(typed[0]["options"]["showCustomLegend"], json!(false));
+        assert_eq!(typed[0]["options"]["isCustomPalette"], json!(true));
+    }
+
+    #[test]
+    fn typed_polyline_matches_legacy_for_the_default_group_and_f64_pairs() {
+        let mut config = test_config("polyline", None);
+        config["extraSettings"]["zoomMode"] = json!("manual");
+        config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "polyline", "items": [{"guid": "line", "title": "Line", "data_type": "geopoint"}]},
+        ]);
+        let body = response(
+            &[("line", "Line", "geopoint")],
+            &[
+                vec![json!("[32, 34]")],
+                vec![json!("[33.5, 35.5]")],
+                vec![json!("[34, 36]")],
+            ],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        assert_typed_geo_matches(&prepared, &fetched);
+        let (view, _) = build_data_view_typed(&prepared, &fetched).expect("typed polyline");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        let children = typed
+            .pointer("/0/collection/children")
+            .and_then(Value::as_array)
+            .expect("children");
+        assert_eq!(children.len(), 2, "show_points is off");
+        assert_eq!(
+            children[0]["feature"]["geometry"]["coordinates"],
+            json!([[32.0, 34.0], [33.5, 35.5]])
+        );
+        let texts: Vec<&str> = children[0]["feature"]["properties"]["data"]
+            .as_array()
+            .expect("tooltip")
+            .iter()
+            .filter_map(|entry| entry["text"].as_str())
+            .collect();
+        assert_eq!(texts, vec!["Отрезок: 32,34 → 33.5,35.5"]);
+        assert!(
+            typed[0].get("bounds").is_none(),
+            "manual zoom mode omits the polyline bounds"
+        );
+    }
+
+    #[test]
+    fn typed_geo_layers_match_legacy_for_a_multi_layer_config() {
+        let polygon = "[[[37.5,55.7],[37.6,55.8],[37.7,55.7],[37.5,55.7]]]";
+        let config = json!({
+            "extraSettings": {},
+            "visualization": {
+                "id": "geolayer",
+                "layers": [
+                    {
+                        "layerSettings": {"type": "geopolygon", "id": "regions", "name": "Regions", "alpha": 80},
+                        "placeholders": [{"id": "geopolygon", "items": [{"guid": "poly", "title": "Polygon", "data_type": "geopolygon"}]}],
+                        "commonPlaceholders": {"colors": [], "colorsConfig": {}, "tooltips": [], "labels": [], "sort": []}
+                    },
+                    {
+                        "layerSettings": {"type": "geopoint", "id": "shops", "name": "Shops", "alpha": 60},
+                        "placeholders": [{"id": "geopoint", "items": [{"guid": "point", "title": "Point", "data_type": "geopoint"}]}],
+                        "commonPlaceholders": {"colors": [], "colorsConfig": {}, "tooltips": [], "labels": [], "sort": []}
+                    },
+                    {
+                        "layerSettings": {"type": "heatmap", "id": "heat", "name": "Heat"},
+                        "placeholders": [{"id": "heatmap", "items": [{"guid": "heat_p", "title": "Heat", "data_type": "geopoint"}]}],
+                        "commonPlaceholders": {"colors": [], "colorsConfig": {}, "tooltips": [], "labels": [], "sort": []}
+                    }
+                ]
+            }
+        });
+        let prepared = prepared(config);
+        let polygon_body = response(&[("poly", "Polygon", "geopolygon")], &[vec![json!(polygon)]]);
+        let point_body = response(
+            &[("point", "Point", "geopoint")],
+            &[
+                vec![json!("[37.61, 55.75]")],
+                vec![json!("[37.62, 55.76]")],
+            ],
+        );
+        let heat_body = response(
+            &[("heat_p", "Heat", "geopoint")],
+            &[vec![json!("[37.63, 55.77]")]],
+        );
+        let mut fetched_layers = fetched(polygon_body);
+        fetched_layers.extend(fetched(point_body));
+        fetched_layers.extend(fetched(heat_body));
+        assert_typed_geo_matches(&prepared, &fetched_layers);
+        let (view, _) =
+            build_data_view_typed(&prepared, &fetched_layers).expect("typed multi-layer geo");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        assert_eq!(typed.as_array().expect("layers").len(), 3);
+        assert!(typed[0]["polygonmap"]["polygons"]["features"].is_array());
+        assert!(typed[1]["collection"]["children"].is_array());
+        assert!(typed[2]["heatmap"].is_array());
+    }
+
+    #[test]
+    fn typed_geo_matches_legacy_for_an_empty_result() {
+        let mut config = test_config("geopoint", None);
+        config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "geopoint", "items": [{"guid": "point", "title": "Points", "data_type": "geopoint"}]},
+        ]);
+        let body = response(&[("point", "Points", "geopoint")], &[]);
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        assert_typed_geo_matches(&prepared, &fetched);
+        let (view, _) = build_data_view_typed(&prepared, &fetched).expect("typed empty geo");
+        let typed = serde_json::to_value(&view).expect("typed value");
+        assert_eq!(typed[0]["collection"]["children"], json!([]));
+        assert_eq!(typed[0]["bounds"], json!([null, null]));
+    }
+
+    /// Checked-in fixture: `scripts/fixtures/charts/geo_typed_parity.json` holds realistic
+    /// data-api responses (`fields` + `result_data[0].rows` with a `legend`) for all geo
+    /// layer kinds, a multi-layer config and an empty result. Every scenario must take the
+    /// typed view and match the legacy Value (and its wire bytes and bounds).
+    #[test]
+    fn typed_geo_matches_legacy_on_the_checked_in_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../scripts/fixtures/charts/geo_typed_parity.json"
+        ))
+        .expect("geo typed parity fixture");
+        let scenarios = fixture.as_object().expect("fixture scenario map");
+        assert_eq!(scenarios.len(), 7, "fixture scenario count");
+        for (name, scenario) in scenarios {
+            let prepared = prepared(scenario["config"].clone());
+            let mut fetched_layers = Vec::new();
+            for body in scenario["bodies"].as_array().expect("fixture bodies") {
+                fetched_layers.extend(fetched(body.clone()));
+            }
+            let (legacy, legacy_bounds) = build_data(&prepared, &fetched_layers)
+                .unwrap_or_else(|error| panic!("{name}: legacy fixture error: {error}"));
+            assert!(
+                legacy
+                    .as_array()
+                    .map(|layers| !layers.is_empty())
+                    .unwrap_or(false),
+                "{name}: the legacy fixture must produce layers"
+            );
+            let (view, typed_bounds) = build_data_view_typed(&prepared, &fetched_layers)
+                .unwrap_or_else(|| panic!("{name}: typed view declined the checked-in fixture"));
+            let typed = serde_json::to_value(&view).expect("typed value");
+            assert_eq!(typed, legacy, "{name}: typed != legacy Value");
+            assert_eq!(
+                serde_json::to_vec(&view).expect("typed bytes"),
+                serde_json::to_vec(&legacy).expect("legacy bytes"),
+                "{name}: typed != legacy wire bytes"
+            );
+            assert_eq!(typed_bounds, legacy_bounds, "{name}: bounds differ");
+        }
+    }
+
+    #[test]
+    fn typed_gate_falls_back_for_array_coordinate_cells() {
+        let mut config = test_config("geopoint", None);
+        config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "geopoint", "items": [{"guid": "point", "title": "Points", "data_type": "geopoint"}]},
+        ]);
+        let body = response(
+            &[("point", "Points", "geopoint")],
+            &[
+                vec![json!("[32.1, 34.8]")],
+                vec![json!([32.2, 34.9])],
+            ],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        // The legacy parser also accepts a coordinate cell that is already a JSON array.
+        let (legacy, _) = build_data(&prepared, &fetched).expect("legacy geo");
+        assert_eq!(
+            legacy[0]["collection"]["children"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert!(
+            build_data_view_typed(&prepared, &fetched).is_none(),
+            "the typed gate must decline array coordinate cells so the legacy Value builder runs"
+        );
+    }
+
+    #[test]
+    fn typed_gate_falls_back_for_objects_inside_coordinate_json() {
+        let mut config = test_config("geopolygon", None);
+        config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "geopolygon", "items": [{"guid": "poly", "title": "Polygon", "data_type": "geopolygon"}]},
+        ]);
+        let body = response(
+            &[("poly", "Polygon", "geopolygon")],
+            &[vec![json!(r#"[[{"lat": 1}]]"#)]],
+        );
+        let prepared = prepared(config);
+        let fetched = fetched(body);
+        let (legacy, bounds) = build_data(&prepared, &fetched).expect("legacy geo");
+        assert_eq!(
+            legacy[0]["polygonmap"]["polygons"]["features"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "legacy keeps a feature whose coordinates contain an object"
+        );
+        assert_eq!(bounds.left_lat, None);
+        assert!(
+            build_data_view_typed(&prepared, &fetched).is_none(),
+            "the typed gate must decline object leaves instead of dropping the feature"
+        );
     }
 
     /// Manual measurement for the geo input fast path and the clone removals in `run` /
@@ -2431,6 +3663,252 @@ mod tests {
              {body_clone_ms:.3} ms, 200 polyline row clones {row_clone_ms:.3} ms",
             dl_api::json_len(&old_body)
         );
+    }
+
+    /// DB-free measurement of the typed geo view against the legacy `Value` builder: each
+    /// iteration builds `data` and serializes it into a `raw_envelope::Envelope` member (the
+    /// two calls the `/api/run` geo path makes). Fixtures are realistic shapes: 240 polygons
+    /// with 48-vertex rings, 4000 points, 2000 cluster points, 3000 heatmap points, and 1200
+    /// polyline rows (4 routes, 300 stops each, points shown). Run with:
+    /// `cargo test --release measure_geo_typed_view -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual measurement"]
+    fn measure_geo_typed_view_against_legacy_value() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        const ITERATIONS: usize = 10;
+
+        fn data_envelope_value(data: &Value) -> Vec<u8> {
+            let mut envelope = crate::raw_envelope::Envelope::with_capacity(256 * 1024);
+            envelope
+                .member_value("data", data)
+                .expect("legacy data member");
+            envelope.finish_bytes()
+        }
+        fn data_envelope_view(data: &crate::geo_view::GeoDataView) -> Vec<u8> {
+            let mut envelope = crate::raw_envelope::Envelope::with_capacity(256 * 1024);
+            envelope
+                .member_serialize("data", data)
+                .expect("typed data member");
+            envelope.finish_bytes()
+        }
+
+        // --- geopolygon: 240 regions, a 48-vertex ring each, gradient value + tooltip ---
+        let mut polygon_config = test_config(
+            "geopolygon",
+            Some(json!({"guid": "value", "title": "Value", "data_type": "float", "type": "MEASURE"})),
+        );
+        {
+            let layer = &mut polygon_config["visualization"]["layers"][0];
+            layer["placeholders"] = json!([{
+                "id": "geopolygon",
+                "items": [{"guid": "poly", "title": "Polygon", "data_type": "geopolygon"}],
+            }]);
+            layer["commonPlaceholders"]["tooltips"] =
+                json!([{"guid": "name", "title": "Region", "data_type": "string"}]);
+        }
+        let polygon_rows: Vec<Vec<Value>> = (0..240)
+            .map(|index| {
+                let center_lat = 40.0 + (index % 20) as f64 * 0.8;
+                let center_lon = 30.0 + (index / 20) as f64 * 0.8;
+                let mut ring: Vec<Value> = (0..48)
+                    .map(|vertex| {
+                        let angle = vertex as f64 / 48.0 * std::f64::consts::TAU;
+                        json!([
+                            center_lat + 0.35 * angle.cos(),
+                            center_lon + 0.35 * angle.sin()
+                        ])
+                    })
+                    .collect();
+                ring.push(ring[0].clone());
+                let polygon = Value::Array(vec![Value::Array(ring)]).to_string();
+                vec![
+                    json!(polygon),
+                    json!(index as f64 * 1.25),
+                    json!(format!("Region {index}")),
+                ]
+            })
+            .collect();
+        let polygon_body = response(
+            &[
+                ("poly", "Polygon", "geopolygon"),
+                ("value", "Value", "float"),
+                ("name", "Region", "string"),
+            ],
+            &polygon_rows,
+        );
+
+        // --- geopoint: 4000 points, size, label, two tooltip fields, gradient colour ---
+        let mut point_config = test_config(
+            "geopoint",
+            Some(json!({"guid": "price", "title": "Price", "data_type": "float", "type": "MEASURE"})),
+        );
+        {
+            let layer = &mut point_config["visualization"]["layers"][0];
+            layer["placeholders"] = json!([
+                {"id": "geopoint", "items": [{"guid": "point", "title": "Points", "data_type": "geopoint"}]},
+                {"id": "size", "items": [{"guid": "size", "title": "Clients", "data_type": "integer", "type": "MEASURE"}]},
+            ]);
+            layer["commonPlaceholders"]["labels"] =
+                json!([{"guid": "label", "title": "Label", "data_type": "string"}]);
+            layer["commonPlaceholders"]["tooltips"] = json!([
+                {"guid": "label", "title": "Label", "data_type": "string"},
+                {"guid": "price", "title": "Price", "data_type": "float"},
+            ]);
+        }
+        let point_fields = [
+            ("point", "Points", "geopoint"),
+            ("size", "Clients", "integer"),
+            ("label", "Label", "string"),
+            ("price", "Price", "float"),
+        ];
+        let point_rows: Vec<Vec<Value>> = (0..4000)
+            .map(|index| {
+                let point = json!([
+                    50.0 + (index % 100) as f64 * 0.01,
+                    30.0 + (index / 100) as f64 * 0.01
+                ])
+                .to_string();
+                vec![
+                    json!(point),
+                    json!(index % 97),
+                    json!(format!("City {index}")),
+                    json!((index % 1000) as f64 / 10.0),
+                ]
+            })
+            .collect();
+        let point_body = response(&point_fields, &point_rows);
+
+        // --- cluster: the same point shape, 2000 rows ---
+        let mut cluster_config = point_config.clone();
+        cluster_config["visualization"]["layers"][0]["layerSettings"]["type"] =
+            json!("geopoint-with-cluster");
+        let cluster_body = response(&point_fields, &point_rows[..2000]);
+
+        // --- heatmap: 3000 points weighted by a float measure ---
+        let mut heatmap_config = test_config(
+            "heatmap",
+            Some(json!({"guid": "traffic", "title": "Traffic", "data_type": "float", "type": "MEASURE"})),
+        );
+        heatmap_config["visualization"]["layers"][0]["placeholders"] = json!([
+            {"id": "heatmap", "items": [{"guid": "heat", "title": "Points", "data_type": "geopoint"}]},
+        ]);
+        let heatmap_rows: Vec<Vec<Value>> = (0..3000)
+            .map(|index| {
+                let point = json!([
+                    55.0 + (index % 60) as f64 * 0.01,
+                    37.0 + (index / 60) as f64 * 0.01
+                ])
+                .to_string();
+                vec![json!(point), json!((index % 500) as f64 * 0.2)]
+            })
+            .collect();
+        let heatmap_body = response(
+            &[("heat", "Points", "geopoint"), ("traffic", "Traffic", "float")],
+            &heatmap_rows,
+        );
+
+        // --- polyline: 4 routes x 300 stops, grouping, measure, colour, date sort, points ---
+        let mut polyline_config = test_config(
+            "polyline",
+            Some(json!({"guid": "zone", "title": "Zone", "data_type": "string", "type": "DIMENSION"})),
+        );
+        {
+            let layer = &mut polyline_config["visualization"]["layers"][0];
+            layer["placeholders"] = json!([
+                {
+                    "id": "polyline",
+                    "items": [{"guid": "line", "title": "Line", "data_type": "geopoint"}],
+                    "settings": {"polylinePoints": "on"}
+                },
+                {"id": "grouping", "items": [{"guid": "route", "title": "Route", "data_type": "string"}]},
+                {"id": "measures", "items": [{"guid": "measure", "title": "Cars", "data_type": "integer"}]},
+            ]);
+            layer["commonPlaceholders"]["sort"] = json!([
+                {"guid": "sort", "title": "Day", "data_type": "date", "format": "DD.MM.YYYY"}
+            ]);
+        }
+        let polyline_rows: Vec<Vec<Value>> = (0..1200)
+            .map(|index| {
+                let route = index % 4;
+                let stop = index / 4;
+                let point = json!([
+                    55.0 + route as f64 + stop as f64 * 0.002,
+                    37.0 + stop as f64 * 0.002
+                ])
+                .to_string();
+                let day = 1 + stop % 28;
+                vec![
+                    json!(point),
+                    json!(format!("R{route}")),
+                    json!(stop),
+                    json!(["A", "B", "C", "D"][route as usize]),
+                    json!(format!("2026-01-{day:02}")),
+                ]
+            })
+            .collect();
+        let polyline_body = response(
+            &[
+                ("line", "Line", "geopoint"),
+                ("route", "Route", "string"),
+                ("measure", "Cars", "integer"),
+                ("zone", "Zone", "string"),
+                ("sort", "Day", "date"),
+            ],
+            &polyline_rows,
+        );
+
+        let fixtures: Vec<(&str, GraphPrepared, Vec<GraphFetched>)> = vec![
+            ("polygons 240x48", prepared(polygon_config), fetched(polygon_body)),
+            ("points 4000", prepared(point_config), fetched(point_body)),
+            ("cluster 2000", prepared(cluster_config), fetched(cluster_body)),
+            ("heatmap 3000", prepared(heatmap_config), fetched(heatmap_body)),
+            ("polyline 1200", prepared(polyline_config), fetched(polyline_body)),
+        ];
+
+        for (name, prepared, fetched_layers) in &fixtures {
+            assert_typed_geo_matches(prepared, fetched_layers);
+            let mut legacy_build = Duration::ZERO;
+            let mut legacy_send = Duration::ZERO;
+            let mut typed_build = Duration::ZERO;
+            let mut typed_send = Duration::ZERO;
+            let mut legacy_bytes = 0;
+            let mut typed_bytes = 0;
+            for _ in 0..ITERATIONS {
+                let started = Instant::now();
+                let (legacy, _) = build_data(prepared, fetched_layers).expect("legacy geo data");
+                legacy_build += started.elapsed();
+                let started = Instant::now();
+                let output = data_envelope_value(&legacy);
+                legacy_send += started.elapsed();
+                legacy_bytes = output.len();
+                black_box(output);
+
+                let started = Instant::now();
+                let (view, _) =
+                    build_data_view_typed(prepared, fetched_layers).expect("typed geo view");
+                typed_build += started.elapsed();
+                let started = Instant::now();
+                let output = data_envelope_view(&view);
+                typed_send += started.elapsed();
+                typed_bytes = output.len();
+                black_box(output);
+            }
+            let count = ITERATIONS as f64;
+            let legacy_build_ms = legacy_build.as_secs_f64() * 1000.0 / count;
+            let legacy_send_ms = legacy_send.as_secs_f64() * 1000.0 / count;
+            let typed_build_ms = typed_build.as_secs_f64() * 1000.0 / count;
+            let typed_send_ms = typed_send.as_secs_f64() * 1000.0 / count;
+            let legacy_ms = legacy_build_ms + legacy_send_ms;
+            let typed_ms = typed_build_ms + typed_send_ms;
+            assert_eq!(legacy_bytes, typed_bytes, "fixture envelope size differs");
+            println!(
+                "{name}: {legacy_bytes} bytes | legacy build {legacy_build_ms:.2} + json \
+                 {legacy_send_ms:.2} = {legacy_ms:.2} ms | typed build {typed_build_ms:.2} + \
+                 json {typed_send_ms:.2} = {typed_ms:.2} ms | {:.2}x",
+                legacy_ms / typed_ms
+            );
+        }
     }
 
 }

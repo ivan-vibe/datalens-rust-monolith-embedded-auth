@@ -6190,7 +6190,9 @@ fn write_geo_envelope(
     envelope
         .member_serialize("timings", context.timings)
         .map_err(io_error)?;
-    envelope.member_value("data", &answer.data).map_err(io_error)?;
+    envelope
+        .member_serialize("data", &answer.data)
+        .map_err(io_error)?;
     envelope
         .member_json_text_serialize("config", &answer.config)
         .map_err(io_error)?;
@@ -9632,7 +9634,7 @@ mod geo_envelope_tests {
     #[tokio::test]
     async fn geo_envelope_keeps_the_json_string_contract() {
         let answer = crate::geo_engine::GeoAnswer {
-            data: json!([{"layer": "points"}]),
+            data: json!([{"layer": "points"}]).into(),
             config: json!({"title": "Geo \"quoted\"", "layers": [1]}),
             library: json!({"series": [{"data": [1, 2]}]}),
             sources: json!({"demo_result": {"data": {"ok": true}}}),
