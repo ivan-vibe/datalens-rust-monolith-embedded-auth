@@ -5482,13 +5482,66 @@ async fn run_table_shared(
 /// `crate::pivot_engine`. A pivot shape that is not ported (sub-totals, multiple measures,
 /// `Measure Names`, ...) falls back to the flat-table builder over the same selection, so the
 /// widget shows its data instead of a 501.
+/// Cache of the serialized pivot config (`build_config` builds a large JSON string by hand
+/// from `shared`, `params` and the row count on every request). The key includes the chart
+/// revision, dataset revision and resolved params, so a config/data change is a miss; the
+/// returned Arc avoids re-serializing the same config on dashboard refreshes.
+fn pivot_config_cached(
+    shared: &Value,
+    params: &Value,
+    rows_length: usize,
+    scope: &RequestScope,
+    entry_id: &str,
+    meta_rev: &Value,
+    dataset_revision: &Value,
+    dataset: &str,
+) -> Result<std::sync::Arc<String>, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<String>>>> = OnceLock::new();
+    static MAX: OnceLock<usize> = OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("PIVOT_CONFIG_CACHE_MAX")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+    });
+    let rev = meta_rev.as_str().unwrap_or("");
+    if max == 0 || entry_id.is_empty() || rev.is_empty() {
+        return crate::pivot_engine::build_config(shared, params, rows_length).map(Arc::new);
+    }
+    let Ok(params_text) = serde_json::to_string(params) else {
+        return crate::pivot_engine::build_config(shared, params, rows_length).map(Arc::new);
+    };
+    let key = format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        scope.tenant, scope.user, scope.branch, entry_id, rev, dataset, dataset_revision, rows_length, params_text
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(value) = cache.get(&key) {
+            return Ok(Arc::clone(value));
+        }
+    }
+    let value = Arc::new(crate::pivot_engine::build_config(shared, params, rows_length)?);
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= max && !cache.contains_key(&key) {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, Arc::clone(&value));
+    }
+    Ok(value)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_rust_pivot(
     state: &Arc<AppState>,
     shared: &Value,
     params: &Value,
     lang: &str,
-    _entry_id: &str,
+    entry_id: &str,
     meta_entry_id: Value,
     meta_key: Value,
     meta_rev: Value,
@@ -5761,8 +5814,17 @@ async fn run_rust_pivot(
         }
     };
     let rows_length = data.rows_len();
-    let config = crate::pivot_engine::build_config(shared, &params, rows_length)
-        .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot config: {message}")))?;
+    let config = pivot_config_cached(
+        shared,
+        &params,
+        rows_length,
+        scope,
+        entry_id,
+        &meta_rev,
+        &revision,
+        dataset,
+    )
+    .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot config: {message}")))?;
     let mut extra = crate::pivot_engine::build_extra(
         shared,
         &json!([{"id": dataset, "fields": response_meta.get("fields").cloned().unwrap_or_else(|| json!([]))}]),
@@ -5789,7 +5851,7 @@ async fn run_rust_pivot(
         request_body: &request_body,
         response: response_meta,
         data: &data,
-        config: &config,
+        config: config.as_str(),
         extra: &extra,
         status: status.as_u16(),
         latency_ms: latency,
