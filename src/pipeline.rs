@@ -5482,6 +5482,73 @@ async fn run_table_shared(
 /// `crate::pivot_engine`. A pivot shape that is not ported (sub-totals, multiple measures,
 /// `Measure Names`, ...) falls back to the flat-table builder over the same selection, so the
 /// widget shows its data instead of a 501.
+/// Cache of the pivot `extra` object (`build_extra` walks the response fields and
+/// placeholder items and rebuilds many `Value` maps on every request). Keyed by the same
+/// pinned chart/dataset revisions + resolved params, and the current palette setting; it
+/// contains no row data, so new database rows do not invalidate it.
+fn pivot_extra_cached(
+    state: &Arc<AppState>,
+    shared: &Value,
+    dataset: &str,
+    response_meta: &Value,
+    params: &Value,
+    scope: &RequestScope,
+    entry_id: &str,
+    meta_rev: &Value,
+    dataset_revision: &Value,
+) -> std::sync::Arc<Value> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Value>>>> = OnceLock::new();
+    static MAX: OnceLock<usize> = OnceLock::new();
+    let build = || {
+        let mut extra = crate::pivot_engine::build_extra(
+            shared,
+            &json!([{"id": dataset, "fields": response_meta.get("fields").cloned().unwrap_or_else(|| json!([]))}]),
+        );
+        if let Some(scheme) = palette_scheme(state) {
+            if let Some(map) = extra.as_object_mut() {
+                map.insert("colors".to_string(), scheme);
+            }
+        }
+        Arc::new(extra)
+    };
+    let max = *MAX.get_or_init(|| {
+        std::env::var("PIVOT_EXTRA_CACHE_MAX")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+    });
+    let rev = meta_rev.as_str().unwrap_or("");
+    if max == 0 || entry_id.is_empty() || rev.is_empty() {
+        return build();
+    }
+    let Ok(params_text) = serde_json::to_string(params) else { return build(); };
+    let palette_text = palette_scheme(state)
+        .and_then(|value| serde_json::to_string(&value).ok())
+        .unwrap_or_default();
+    let key = format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        scope.tenant, scope.user, scope.branch, entry_id, rev, dataset, dataset_revision, params_text, palette_text
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(value) = cache.get(&key) {
+            return Arc::clone(value);
+        }
+    }
+    let value = build();
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= max && !cache.contains_key(&key) {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, Arc::clone(&value));
+    }
+    value
+}
+
 /// Cache of the serialized pivot config (`build_config` builds a large JSON string by hand
 /// from `shared`, `params` and the row count on every request). The key includes the chart
 /// revision, dataset revision and resolved params, so a config/data change is a miss; the
@@ -5825,15 +5892,17 @@ async fn run_rust_pivot(
         dataset,
     )
     .map_err(|message| (StatusCode::BAD_REQUEST, format!("pivot config: {message}")))?;
-    let mut extra = crate::pivot_engine::build_extra(
+    let extra = pivot_extra_cached(
+        state,
         shared,
-        &json!([{"id": dataset, "fields": response_meta.get("fields").cloned().unwrap_or_else(|| json!([]))}]),
+        dataset,
+        response_meta,
+        &params,
+        scope,
+        entry_id,
+        &meta_rev,
+        &revision,
     );
-    if let Some(scheme) = palette_scheme(state) {
-        if let Some(map) = extra.as_object_mut() {
-            map.insert("colors".to_string(), scheme);
-        }
-    }
     let latency = fetch_ended.duration_since(fetch_started).as_millis() as u64;
     let completed = std::time::Instant::now();
     let elapsed = completed.duration_since(started).as_secs_f64() * 1000.0;
