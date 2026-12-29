@@ -116,3 +116,13 @@ flush.
 * `x-dl-stream` — внутренний маркер для слоя сжатия, клиенту он не отдаётся.
 * Сжатие стрима per-line: при очень высокой частоте мелких чартов zstd-1 всё равно тратит
   CPU на кадр. Если чарты мелкие и быстрые, `DL_COMPRESSION=off` может оказаться быстрее.
+
+## CPU-путь на полностью DB-free моках (2026-12-29)
+
+Отдельный стенд без Postgres/US/data-api описан в `BENCHMARKS.md`: `US_MOCK_DIR` +
+`DL_MOCK_INPROC` (`fields`/`pivot`/`result`/`distinct`), ответ hw2 51 395 байт.
+Оставлены только A/B-победители: `aws_lc_rs` для PS256 JWT, ревизионные кеши pivot
+`config`, `extra`, typed response meta. Ключи включают tenant/user/branch + entry + revId +
+dataset revision + params (где нужно — palette/rows_len), поэтому новые строки БД и смена
+метаданных не отдают старый результат. Строки данных в эти кеши не попадают.
+Подробные цифры и коммиты — в `BENCHMARKS.md`; полный прогон тестов: 246 passed.
