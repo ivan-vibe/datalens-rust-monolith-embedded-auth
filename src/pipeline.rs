@@ -5482,6 +5482,58 @@ async fn run_table_shared(
 /// `crate::pivot_engine`. A pivot shape that is not ported (sub-totals, multiple measures,
 /// `Measure Names`, ...) falls back to the flat-table builder over the same selection, so the
 /// widget shows its data instead of a 501.
+/// Cache of the typed pivot envelope metadata (`blocks`/`fields`/`data_export`).
+/// Converting a 60-field `PivotResponse` into a `Value` tree per request is allocation-heavy;
+/// for the same pinned chart/dataset revision + resolved params the metadata is identical.
+/// No row values are cached: `data` is always rebuilt/bound from the current response.
+fn pivot_response_meta_cached(
+    body: &dl_api::dto::PivotResponse,
+    scope: &RequestScope,
+    entry_id: &str,
+    meta_rev: &Value,
+    dataset_revision: &Value,
+    dataset: &str,
+    params: &Value,
+) -> Result<std::sync::Arc<Value>, String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Value>>>> = OnceLock::new();
+    static MAX: OnceLock<usize> = OnceLock::new();
+    let max = *MAX.get_or_init(|| {
+        std::env::var("PIVOT_RESPONSE_META_CACHE_MAX")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+    });
+    let rev = meta_rev.as_str().unwrap_or("");
+    if max == 0 || entry_id.is_empty() || rev.is_empty() {
+        return crate::pivot_engine::typed_pivot_response_meta(body).map(Arc::new);
+    }
+    let Ok(params_text) = serde_json::to_string(params) else {
+        return crate::pivot_engine::typed_pivot_response_meta(body).map(Arc::new);
+    };
+    let key = format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        scope.tenant, scope.user, scope.branch, entry_id, rev, dataset, dataset_revision, params_text
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock() {
+        if let Some(value) = cache.get(&key) {
+            return Ok(Arc::clone(value));
+        }
+    }
+    let value = Arc::new(crate::pivot_engine::typed_pivot_response_meta(body)?);
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= max && !cache.contains_key(&key) {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, Arc::clone(&value));
+    }
+    Ok(value)
+}
+
 /// Cache of the pivot `extra` object (`build_extra` walks the response fields and
 /// placeholder items and rebuilds many `Value` maps on every request). Keyed by the same
 /// pinned chart/dataset revisions + resolved params, and the current palette setting; it
@@ -5814,7 +5866,7 @@ async fn run_rust_pivot(
     // Typed fast path straight from the `PivotResponse`; the Value body is materialized
     // only when the simple view does not apply (the legacy builders then take over).
     let mut materialized_body: Option<Value> = None;
-    let mut typed_meta: Option<Value> = None;
+    let mut typed_meta: Option<std::sync::Arc<Value>> = None;
     let data = match &fetched {
         PivotFetched::Typed { body, .. } => {
             match crate::pivot_engine::build_data_view_typed(
@@ -5827,8 +5879,16 @@ async fn run_rust_pivot(
             {
                 Some(data) => {
                     typed_meta = Some(
-                        crate::pivot_engine::typed_pivot_response_meta(body)
-                            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                        pivot_response_meta_cached(
+                            body,
+                            scope,
+                            entry_id,
+                            &meta_rev,
+                            &revision,
+                            dataset,
+                            &params,
+                        )
+                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
                     );
                     data
                 }
@@ -5866,7 +5926,7 @@ async fn run_rust_pivot(
     // The envelope/extra metadata (`blocks`, `fields`, `data_export`): the materialized
     // body for the fallback / HTTP paths, or the small typed meta view on the fast path.
     let response_meta: &Value = if let Some(meta) = &typed_meta {
-        meta
+        meta.as_ref()
     } else if let Some(body) = &materialized_body {
         body
     } else {
