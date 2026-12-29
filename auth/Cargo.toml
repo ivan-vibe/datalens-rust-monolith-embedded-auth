@@ -22,7 +22,7 @@ getrandom = "0.2"
 httpdate = "1"
 # Same feature set the monolith's vendored data-api uses: PEM keys + pure-Rust
 # RSA-PSS (no ring/aws-lc build dependency).
-jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 # Node `crypto.scrypt` defaults (N=16384, r=8, p=1, 64-byte key). The low-level
 # function is enough; the PHC/`Scrypt` struct features are not used.
 scrypt = { version = "0.12", default-features = false }

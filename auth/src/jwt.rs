@@ -53,6 +53,13 @@ pub fn normalize_pem(value: &str) -> String {
 
 impl Jwt {
     pub fn new(private_key: &str, public_key: &str, access_ttl: i64) -> Result<Self> {
+        // jsonwebtoken 11 has no default crypto provider when the RustCrypto feature is off.
+        // Install the aws-lc-rs one once; its RSA/PS256 verification is hardware-accelerated
+        // instead of the num-bigint RustCrypto implementation.
+        static PROVIDER: std::sync::Once = std::sync::Once::new();
+        PROVIDER.call_once(|| {
+            let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        });
         let encoding = EncodingKey::from_rsa_pem(normalize_pem(private_key).as_bytes())
             .context("TOKEN_PRIVATE_KEY is not a PEM RSA private key")?;
         let decoding = DecodingKey::from_rsa_pem(normalize_pem(public_key).as_bytes())
