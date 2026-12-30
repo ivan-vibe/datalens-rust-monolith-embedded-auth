@@ -4946,6 +4946,7 @@ async fn run_rust_table(
     response_id: &str,
     started: std::time::Instant,
     scope: &RequestScope,
+    cacheable_shared: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     let visualization_id = shared
         .pointer("/visualization/id")
@@ -4968,6 +4969,7 @@ async fn run_rust_table(
         response_id,
         started,
         scope,
+        cacheable_shared,
     )
     .await
 }
@@ -5131,6 +5133,7 @@ async fn run_table_shared(
     response_id: &str,
     started: std::time::Instant,
     scope: &RequestScope,
+    cacheable_shared: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     let dataset = shared_dataset_ids(shared)
         .into_iter()
@@ -5157,18 +5160,29 @@ async fn run_table_shared(
         Err(_) => (Arc::new(json!([])), Arc::new(Value::Null)),
     };
     let expanded = heal_chart_fields(&expanded, &dataset_fields);
-    let request_body = table_request_cached(
-        &expanded,
-        params,
-        dataset,
-        &revision,
-        &dataset_fields,
-        drill.as_ref(),
-        &scope.branch,
-        &meta_entry_id,
-        &meta_rev,
-        lang,
-    );
+    let request_body = if cacheable_shared {
+        table_request_cached(
+            &expanded,
+            params,
+            dataset,
+            &revision,
+            &dataset_fields,
+            drill.as_ref(),
+            &scope.branch,
+            &meta_entry_id,
+            &meta_rev,
+            lang,
+        )
+    } else {
+        std::sync::Arc::new(table_request(
+            &expanded,
+            params,
+            dataset,
+            &revision,
+            &dataset_fields,
+            drill.as_ref(),
+        ))
+    };
     let fetch_started = std::time::Instant::now();
     // v8.2: typed in-process data-api (embedded track) → table fields/rows are moved out of
     // the typed `ResultResponse`; the HTTP fallback moves them out of the parsed `Value`
@@ -5417,13 +5431,22 @@ async fn run_table_shared(
         forbidden,
         state.default_color_palette,
     );
-    let extra = chart_extra_cached(
-        state,
-        shared,
-        &json!([{"id": dataset, "fields": fields}]),
-        forbidden,
-        Some(&extra_key),
-    );
+    let extra = if cacheable_shared {
+        chart_extra_cached(
+            state,
+            shared,
+            &json!([{"id": dataset, "fields": fields}]),
+            forbidden,
+            Some(&extra_key),
+        )
+    } else {
+        std::sync::Arc::new(chart_extra(
+            state,
+            shared,
+            &json!([{"id": dataset, "fields": fields}]),
+            forbidden,
+        ))
+    };
     let completed = std::time::Instant::now();
     let timings = MetricTimings::from_native_stages(started, fetch_started, fetch_ended, completed);
     let _elapsed = completed.duration_since(started).as_secs_f64() * 1000.0;
@@ -5629,6 +5652,7 @@ async fn run_rust_pivot(
     response_id: &str,
     started: std::time::Instant,
     scope: &RequestScope,
+    cacheable_shared: bool,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     if let Err(message) = crate::pivot_engine::supports(shared) {
         // A pivot shape the Rust engine does not build (multiple measures, `Measure Names`
@@ -5650,6 +5674,7 @@ async fn run_rust_pivot(
             response_id,
             started,
             scope,
+            cacheable_shared,
         )
         .await;
     }
@@ -5895,12 +5920,15 @@ async fn run_rust_pivot(
         }
     };
     let rows_length = data.rows_len();
+    // Inline `shared` (the chart editor previews unsaved edits) has no trustworthy revId
+    // covering its content: never reuse a cache entry for it.
+    let cache_entry_id = if cacheable_shared { entry_id } else { "" };
     let config = pivot_config_cached(
         shared,
         &params,
         rows_length,
         scope,
-        entry_id,
+        cache_entry_id,
         &meta_rev,
         &revision,
         dataset,
@@ -5913,7 +5941,7 @@ async fn run_rust_pivot(
         response_meta,
         &params,
         scope,
-        entry_id,
+        cache_entry_id,
         &meta_rev,
         &revision,
     );
@@ -8789,6 +8817,7 @@ async fn ui_run_inner(
             &response_id,
             started,
             &scope,
+            !has_inline_shared,
         )
         .await
         {
@@ -8816,6 +8845,7 @@ async fn ui_run_inner(
             &response_id,
             started,
             &scope,
+            !has_inline_shared,
         )
         .await
         {
@@ -10817,6 +10847,20 @@ mod cache_safety_tests {
             &a,
             &pivot_config_cached(&shared, &params, 8, &scope_a, "cache-test-chart", &json!("rev-1"), &dataset_rev, "ds").unwrap()
         ));
+    }
+
+    #[test]
+    fn empty_entry_id_disables_pivot_config_cache_for_inline_shared() {
+        let shared = json!({
+            "visualization": {"id": "pivotTable", "placeholders": []},
+            "extraSettings": {}
+        });
+        let params = json!({});
+        let dataset_rev = json!("ds-rev-inline");
+        let scope_a = scope("user-a");
+        let a = pivot_config_cached(&shared, &params, 1, &scope_a, "", &json!("rev-1"), &dataset_rev, "ds").unwrap();
+        let b = pivot_config_cached(&shared, &params, 1, &scope_a, "", &json!("rev-1"), &dataset_rev, "ds").unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
     }
 
     #[test]

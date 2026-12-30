@@ -104,4 +104,11 @@ arm64; в поставке — исходники + Dockerfile'ы, образы 
 | кеш pivot extra | `914b65f` | c100 1319/1297→1913/1578; c8 медиана 2118→2546 |
 | кеш typed response meta — **удалён после аудита** | `262922a` (revert in next) | ключ не включал ревизию подключения, а `data_export` зависит от прав подключения → мог отдать устаревшие разрешения; A/B c100 1261/1326→1498/1491, c8 смешанно |
 
-`cargo test --release`: 248 passed, 0 failed, 10 ignored после каждого изменения.
+`cargo test --release`: 249 passed, 0 failed, 10 ignored после каждого изменения.
+
+
+Безопасность кешей: inline `shared` (предпросмотр несохранённых правок в редакторе) идёт с revId сохранённой версии,
+поэтому pivot/table-кеши для него отключены (`cacheable_shared = !has_inline_shared`). Кеш
+`pivot_response_meta_cached` удалён: его ключ не содержал ревизию подключения, от которой зависит
+`data_export`. Ключи оставшихся кешей включают tenant/user/branch, ревизии чарта и датасета, params,
+а где нужно — rows_len и palette.
