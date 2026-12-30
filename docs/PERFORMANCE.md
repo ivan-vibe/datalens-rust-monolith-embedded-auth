@@ -121,8 +121,9 @@ flush.
 
 Отдельный стенд без Postgres/US/data-api описан в `BENCHMARKS.md`: `US_MOCK_DIR` +
 `DL_MOCK_INPROC` (`fields`/`pivot`/`result`/`distinct`), ответ hw2 51 395 байт.
-Оставлены только A/B-победители: `aws_lc_rs` для PS256 JWT, ревизионные кеши pivot
-`config`, `extra`, typed response meta. Ключи включают tenant/user/branch + entry + revId +
+Оставлены только безопасные A/B-победители: `aws_lc_rs` для PS256 JWT, ревизионные кеши pivot
+`config`, `extra`. Кеш typed response meta был измерен, но удалён: его ключ не включал
+ревизию подключения, от которой зависят `data_export`-разрешения. Ключи включают tenant/user/branch + entry + revId +
 dataset revision + params (где нужно — palette/rows_len), поэтому новые строки БД и смена
 метаданных не отдают старый результат. Строки данных в эти кеши не попадают.
 Подробные цифры и коммиты — в `BENCHMARKS.md`; полный прогон тестов: 246 passed.

@@ -5482,56 +5482,19 @@ async fn run_table_shared(
 /// `crate::pivot_engine`. A pivot shape that is not ported (sub-totals, multiple measures,
 /// `Measure Names`, ...) falls back to the flat-table builder over the same selection, so the
 /// widget shows its data instead of a 501.
-/// Cache of the typed pivot envelope metadata (`blocks`/`fields`/`data_export`).
-/// Converting a 60-field `PivotResponse` into a `Value` tree per request is allocation-heavy;
-/// for the same pinned chart/dataset revision + resolved params the metadata is identical.
-/// No row values are cached: `data` is always rebuilt/bound from the current response.
-fn pivot_response_meta_cached(
-    body: &dl_api::dto::PivotResponse,
+fn pivot_extra_cache_key(
     scope: &RequestScope,
     entry_id: &str,
-    meta_rev: &Value,
-    dataset_revision: &Value,
+    rev: &str,
     dataset: &str,
-    params: &Value,
-) -> Result<std::sync::Arc<Value>, String> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Value>>>> = OnceLock::new();
-    static MAX: OnceLock<usize> = OnceLock::new();
-    let max = *MAX.get_or_init(|| {
-        std::env::var("PIVOT_RESPONSE_META_CACHE_MAX")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(256)
-    });
-    let rev = meta_rev.as_str().unwrap_or("");
-    if max == 0 || entry_id.is_empty() || rev.is_empty() {
-        return crate::pivot_engine::typed_pivot_response_meta(body).map(Arc::new);
-    }
-    let Ok(params_text) = serde_json::to_string(params) else {
-        return crate::pivot_engine::typed_pivot_response_meta(body).map(Arc::new);
-    };
-    let key = format!(
-        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
-        scope.tenant, scope.user, scope.branch, entry_id, rev, dataset, dataset_revision, params_text
-    );
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock() {
-        if let Some(value) = cache.get(&key) {
-            return Ok(Arc::clone(value));
-        }
-    }
-    let value = Arc::new(crate::pivot_engine::typed_pivot_response_meta(body)?);
-    if let Ok(mut cache) = cache.lock() {
-        if cache.len() >= max && !cache.contains_key(&key) {
-            if let Some(oldest) = cache.keys().next().cloned() {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(key, Arc::clone(&value));
-    }
-    Ok(value)
+    dataset_revision: &Value,
+    params_text: &str,
+    palette_text: &str,
+) -> String {
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        scope.tenant, scope.user, scope.branch, entry_id, rev, dataset, dataset_revision, params_text, palette_text
+    )
 }
 
 /// Cache of the pivot `extra` object (`build_extra` walks the response fields and
@@ -5579,9 +5542,8 @@ fn pivot_extra_cached(
     let palette_text = palette_scheme(state)
         .and_then(|value| serde_json::to_string(&value).ok())
         .unwrap_or_default();
-    let key = format!(
-        "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
-        scope.tenant, scope.user, scope.branch, entry_id, rev, dataset, dataset_revision, params_text, palette_text
+    let key = pivot_extra_cache_key(
+        scope, entry_id, rev, dataset, dataset_revision, &params_text, &palette_text,
     );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(cache) = cache.lock() {
@@ -5866,7 +5828,7 @@ async fn run_rust_pivot(
     // Typed fast path straight from the `PivotResponse`; the Value body is materialized
     // only when the simple view does not apply (the legacy builders then take over).
     let mut materialized_body: Option<Value> = None;
-    let mut typed_meta: Option<std::sync::Arc<Value>> = None;
+    let mut typed_meta: Option<Value> = None;
     let data = match &fetched {
         PivotFetched::Typed { body, .. } => {
             match crate::pivot_engine::build_data_view_typed(
@@ -5879,16 +5841,8 @@ async fn run_rust_pivot(
             {
                 Some(data) => {
                     typed_meta = Some(
-                        pivot_response_meta_cached(
-                            body,
-                            scope,
-                            entry_id,
-                            &meta_rev,
-                            &revision,
-                            dataset,
-                            &params,
-                        )
-                        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
+                        crate::pivot_engine::typed_pivot_response_meta(body)
+                            .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?,
                     );
                     data
                 }
@@ -5926,7 +5880,7 @@ async fn run_rust_pivot(
     // The envelope/extra metadata (`blocks`, `fields`, `data_export`): the materialized
     // body for the fallback / HTTP paths, or the small typed meta view on the fast path.
     let response_meta: &Value = if let Some(meta) = &typed_meta {
-        meta.as_ref()
+        meta
     } else if let Some(body) = &materialized_body {
         body
     } else {
@@ -10811,4 +10765,73 @@ mod gravity_v9_tests {
         assert!(a1.is_object());
     }
 
+}
+
+
+#[cfg(test)]
+mod cache_safety_tests {
+    use super::*;
+
+    fn scope(user: &str) -> RequestScope {
+        RequestScope {
+            tenant: "tenant-a".to_string(),
+            user: user.to_string(),
+            branch: "published".to_string(),
+            rev: String::new(),
+            cache_allowed: true,
+            headers: axum::http::HeaderMap::new(),
+        }
+    }
+
+    #[test]
+    fn pivot_config_cache_is_keyed_by_revision_scope_and_params() {
+        let shared = json!({
+            "visualization": {"id": "pivotTable", "placeholders": []},
+            "extraSettings": {}
+        });
+        let params = json!({"p": "a"});
+        let dataset_rev = json!("ds-rev-1");
+        let scope_a = scope("user-a");
+        let a = pivot_config_cached(
+            &shared, &params, 7, &scope_a, "cache-test-chart", &json!("rev-1"), &dataset_rev, "ds",
+        )
+        .unwrap();
+        let again = pivot_config_cached(
+            &shared, &params, 7, &scope_a, "cache-test-chart", &json!("rev-1"), &dataset_rev, "ds",
+        )
+        .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &again));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &pivot_config_cached(&shared, &json!({"p": "b"}), 7, &scope_a, "cache-test-chart", &json!("rev-1"), &dataset_rev, "ds").unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &pivot_config_cached(&shared, &params, 7, &scope_a, "cache-test-chart", &json!("rev-2"), &dataset_rev, "ds").unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &pivot_config_cached(&shared, &params, 7, &scope("user-b"), "cache-test-chart", &json!("rev-1"), &dataset_rev, "ds").unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &a,
+            &pivot_config_cached(&shared, &params, 8, &scope_a, "cache-test-chart", &json!("rev-1"), &dataset_rev, "ds").unwrap()
+        ));
+    }
+
+    #[test]
+    fn pivot_extra_cache_key_isolates_scope_revisions_params_and_palette() {
+        let base = pivot_extra_cache_key(&scope("user-a"), "chart", "rev-1", "ds", &json!("ds-rev-1"), "p", "palette-a");
+        let same = pivot_extra_cache_key(&scope("user-a"), "chart", "rev-1", "ds", &json!("ds-rev-1"), "p", "palette-a");
+        assert_eq!(base, same);
+        for other in [
+            pivot_extra_cache_key(&scope("user-b"), "chart", "rev-1", "ds", &json!("ds-rev-1"), "p", "palette-a"),
+            pivot_extra_cache_key(&scope("user-a"), "chart", "rev-2", "ds", &json!("ds-rev-1"), "p", "palette-a"),
+            pivot_extra_cache_key(&scope("user-a"), "chart", "rev-1", "ds", &json!("ds-rev-2"), "p", "palette-a"),
+            pivot_extra_cache_key(&scope("user-a"), "chart", "rev-1", "ds", &json!("ds-rev-1"), "p2", "palette-a"),
+            pivot_extra_cache_key(&scope("user-a"), "chart", "rev-1", "ds", &json!("ds-rev-1"), "p", "palette-b"),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
 }
